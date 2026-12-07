@@ -1,0 +1,148 @@
+{
+  "source": "md/uma_pilot_20261207/inputs/crystal_complex_unprepared.cif",
+  "source_sha256": "2c18cfe423960c2c626a0f2a6604916fb14eceb8248e488858c073777f44b96c",
+  "script_sha256": "95898766726737b054a1edb11e67ec02e5306b1e31fa23979158398cc45a806c",
+  "openmm_version": "8.6.1",
+  "protein_chain": "A",
+  "protein_residues": 463,
+  "protein_atoms": 3548,
+  "replacements": [
+    [
+      "15",
+      "MSE",
+      "MET"
+    ],
+    [
+      "31",
+      "MSE",
+      "MET"
+    ],
+    [
+      "110",
+      "MSE",
+      "MET"
+    ],
+    [
+      "115",
+      "MSE",
+      "MET"
+    ],
+    [
+      "135",
+      "MSE",
+      "MET"
+    ],
+    [
+      "138",
+      "MSE",
+      "MET"
+    ],
+    [
+      "187",
+      "MSE",
+      "MET"
+    ],
+    [
+      "194",
+      "MSE",
+      "MET"
+    ],
+    [
+      "199",
+      "MSE",
+      "MET"
+    ],
+    [
+      "209",
+      "MSE",
+      "MET"
+    ],
+    [
+      "228",
+      "MSE",
+      "MET"
+    ],
+    [
+      "236",
+      "MSE",
+      "MET"
+    ],
+    [
+      "371",
+      "MSE",
+      "MET"
+    ],
+    [
+      "400",
+      "MSE",
+      "MET"
+    ]
+  ],
+  "added_atoms": [
+    [
+      "15",
+      "SD"
+    ],
+    [
+      "31",
+      "SD"
+    ],
+    [
+      "110",
+      "SD"
+    ],
+    [
+      "115",
+      "SD"
+    ],
+    [
+      "135",
+      "SD"
+    ],
+    [
+      "138",
+      "SD"
+    ],
+    [
+      "187",
+      "SD"
+    ],
+    [
+      "194",
+      "SD"
+    ],
+    [
+      "199",
+      "SD"
+    ],
+    [
+      "209",
+      "SD"
+    ],
+    [
+      "228",
+      "SD"
+    ],
+    [
+      "236",
+      "SD"
+    ],
+    [
+      "371",
+      "SD"
+    ],
+    [
+      "400",
+      "SD"
+    ],
+    [
+      "473",
+      "OXT"
+    ]
+  ],
+  "terminal_model": "Free termini on resolved segment",
+  "missing_residues_rebuilt": false,
+  "hydrogens_added": false,
+  "repair_seed": 20261207,
+  "max_existing_atom_displacement_angstrom": 0.0
+}

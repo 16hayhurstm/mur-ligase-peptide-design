@@ -1,0 +1,13 @@
+{
+  "source": "/home/amp/murligase-peptide-docking-myles/data/1P3D.cif",
+  "source_sha256": "dba58d35a1eeedf1440abe536c930422cedadd5763d799bfc996761710a05689",
+  "retained_chains": [
+    "A",
+    "C",
+    "D",
+    "E",
+    "F",
+    "K"
+  ],
+  "status": "Extracted crystal coordinates; not parameterised"
+}
