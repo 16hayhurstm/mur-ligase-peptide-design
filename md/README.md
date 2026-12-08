@@ -19,11 +19,11 @@ Initial preparation performed on Epicac on 7 December 2026.
 ## Current status
 
 Crystal component extraction and protein heavy-atom repair are scripted.
-Ligand inspection was initially performed interactively and still needs
-a saved script.
+UMA chemical preparation is scripted; see ligand_preparation.md.
 
-Ligand protonation, force-field parameters, manganese treatment and
-protein protonation remain to be finalised. No MD has been run.
+The initial UMA model uses charge -3, annotated at pH 7.4. ANP
+protonation, force-field parameters, manganese treatment and protein
+protonation remain to be finalised. No MD has been run.
 
 Environment records and preparation manifests are under
 uma_pilot_20261207/. Large simulation outputs will be stored separately.
