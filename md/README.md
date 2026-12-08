@@ -18,11 +18,25 @@ Initial preparation performed on Epicac on 7 December 2026.
 
 ## Current status
 
-Protein heavy-atom repair is scripted. Extraction and ligand inspection
-were initially performed interactively and still need saved scripts.
+Crystal component extraction and protein heavy-atom repair are scripted.
+Ligand inspection was initially performed interactively and still needs
+a saved script.
 
 Ligand protonation, force-field parameters, manganese treatment and
 protein protonation remain to be finalised. No MD has been run.
 
 Environment records and preparation manifests are under
 uma_pilot_20261207/. Large simulation outputs will be stored separately.
+
+## Reproduce crystal extraction
+
+From the repository root, with the murc-md environment active:
+
+    python python/extract_md_complex.py data/1P3D.cif \
+      --chains A C D E F K \
+      --expected-sha256 dba58d35a1eeedf1440abe536c930422cedadd5763d799bfc996761710a05689 \
+      --out-dir runs/md_complex_extraction_reproduction
+
+Use a new output directory. The checked example retained 4,026 atoms
+with zero coordinate round-trip error. Its verification manifest is
+uma_pilot_20261207/metadata/crystal_extraction_verification.json.

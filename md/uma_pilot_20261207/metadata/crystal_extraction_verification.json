@@ -1,0 +1,57 @@
+{
+  "source": "/home/amp/murligase-peptide-docking-myles/data/1P3D.cif",
+  "source_sha256": "dba58d35a1eeedf1440abe536c930422cedadd5763d799bfc996761710a05689",
+  "script_sha256": "ca33b074f3401e72093651501ddcac981de743b46cf53b3149d79af66e11a3dd",
+  "openmm_version": "8.6.1",
+  "retained_chains": [
+    "A",
+    "C",
+    "D",
+    "E",
+    "F",
+    "K"
+  ],
+  "inventory": {
+    "A": {
+      "ILE": 38,
+      "PRO": 16,
+      "GLU": 27,
+      "MSE": 14,
+      "ARG": 23,
+      "VAL": 39,
+      "GLN": 23,
+      "HIS": 14,
+      "PHE": 15,
+      "GLY": 42,
+      "ALA": 46,
+      "SER": 25,
+      "LEU": 36,
+      "ASN": 15,
+      "TYR": 14,
+      "ASP": 31,
+      "THR": 20,
+      "LYS": 20,
+      "CYS": 3,
+      "TRP": 2
+    },
+    "C": {
+      "MN": 1
+    },
+    "D": {
+      "MN": 1
+    },
+    "E": {
+      "UMA": 1
+    },
+    "F": {
+      "ANP": 1
+    },
+    "K": {
+      "HOH": 397
+    }
+  },
+  "atoms": 4026,
+  "output_sha256": "2c18cfe423960c2c626a0f2a6604916fb14eceb8248e488858c073777f44b96c",
+  "coordinate_roundtrip_error_angstrom": 0.0,
+  "status": "Extracted crystal coordinates; not parameterised"
+}
