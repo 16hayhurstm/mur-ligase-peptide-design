@@ -312,10 +312,12 @@ def check_standard_residues(
         )
     incomplete = [f.as_dict() for f in findings if f.missing_atoms]
     if incomplete:
+        missing_by_residue = [
+            (f["name"] + f["author_seqid"], f["missing_atoms"])
+            for f in incomplete
+        ]
         raise MdSystemError(
-            f"{role}: missing heavy atoms in "
-            f"{[(f['name'] + f['author_seqid'], f['missing_atoms'])
-               for f in incomplete]}. "
+            f"{role}: missing heavy atoms in {missing_by_residue}. "
             "This stage does not reconstruct them: an absent side-chain atom "
             "is a defect in the input, and rebuilding it silently would put an "
             "invented coordinate into the benchmark."
