@@ -21,6 +21,11 @@ Initial preparation performed on Epicac on 7 December 2026.
 Crystal component extraction and protein heavy-atom repair are scripted.
 UMA chemical preparation is scripted; see ligand_preparation.md.
 
+A separate protein-and-peptide throughput benchmark is scripted; see
+throughput_benchmark.md. It excludes UMA, ANP, manganese and the
+crystallographic waters so that ff14SB alone covers the system, and it
+measures computational cost only. It has not been run.
+
 The initial UMA model uses charge -3, annotated at pH 7.4. ANP
 protonation, force-field parameters, manganese treatment and protein
 protonation remain to be finalised. No MD has been run.

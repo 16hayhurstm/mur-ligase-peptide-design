@@ -32,6 +32,40 @@ Setup:
 
 Note that `pip install vina` provides the **Python bindings only**, not a `vina` command-line binary. Docking is therefore driven from Python (`from vina import Vina`). The package is not available on conda-forge under that name.
 
+## murc-md — molecular dynamics
+
+Used for the OpenMM pilot and the MurC–peptide throughput benchmark. Separate
+from the two environments above and not interchangeable with them: it carries
+Python 3.11, gemmi 0.7.5 and numpy 2.4.6.
+
+The versions below are read from the recorded explicit package list,
+`md/uma_pilot_20261207/metadata/conda-linux-64.explicit.txt`, captured on
+Epicac on 7 December 2026. They are a record of that installation, not a
+verified reproduction.
+
+| package | version |
+|---|---|
+| python | 3.11 |
+| openmm | 8.6.1 |
+| pdbfixer | 1.12 |
+| parmed | 4.3.1 |
+| ambertools | 26.0 |
+| rdkit | 2026.09.3 |
+| gemmi | 0.7.5 |
+| numpy | 2.4.6 |
+| scipy | 1.17.1 |
+| cuda-version | 12.9 |
+
+**pytest is not installed in this environment.** Tests that run here must be
+driven with the standard library's runner:
+
+    python -m unittest discover -s tests -t tests -p "test_md_*.py"
+
+AutoDock Vina, Meeko and the docking project's ligand helper modules are
+absent, so the docking-stage scripts and their tests do not run here. That
+separation is deliberate: docking atom types and partial charges have no part
+in MD parameterisation.
+
 ## boltzgen — generative design
 
 Used only for BoltzGen design runs.
