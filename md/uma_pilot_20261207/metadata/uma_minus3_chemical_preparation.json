@@ -1,0 +1,563 @@
+{
+  "schema": "murc-md-ligand/1",
+  "component": "UMA",
+  "source": "data/1P3D.cif",
+  "source_sha256": "dba58d35a1eeedf1440abe536c930422cedadd5763d799bfc996761710a05689",
+  "canonical_chain": "E",
+  "source_residue_id": "602",
+  "ccd": "md/uma_pilot_20261207/inputs/ccd/UMA.cif",
+  "ccd_sha256": "1efc8757b1ffa8a82d060f6e68cf92de9e0ed345f022af4eb6566a22e1c32eaf",
+  "script_sha256": "475e695f6525989e7be65a8b917c66263b33bb03d6930b2a21797fba99e45266",
+  "python_version": "3.11.18",
+  "numpy_version": "2.4.6",
+  "openmm_version": "8.6.1",
+  "rdkit_version": "2026.09.3",
+  "modelled_ph": 7.4,
+  "protonation_justification": "Initial near-neutral-pH MD pilot: deprotonate both diphosphate OH groups and the alanine carboxyl group, giving UMA -3. Bound-site protonation remains a modelling assumption.",
+  "deprotonated_atoms": [
+    "O2A",
+    "O2B",
+    "O20"
+  ],
+  "removed_ccd_hydrogens": [
+    "HOA2",
+    "HOB2",
+    "HO2"
+  ],
+  "formal_charge": -3,
+  "formula": "C23H33N4O20P2-3",
+  "heavy_atoms": 49,
+  "hydrogens": 33,
+  "ccd_carbon_stereo": {
+    "C1B": "R",
+    "C2B": "R",
+    "C3B": "S",
+    "C4B": "R",
+    "C1'": "R",
+    "C2'": "R",
+    "C3'": "R",
+    "C4'": "S",
+    "C5'": "R",
+    "C18": "R",
+    "C21": "S"
+  },
+  "model_carbon_stereo": {
+    "C1B": "R",
+    "C2B": "R",
+    "C3B": "S",
+    "C4B": "R",
+    "C1'": "R",
+    "C2'": "R",
+    "C3'": "R",
+    "C4'": "S",
+    "C5'": "R",
+    "C18": "R",
+    "C21": "S"
+  },
+  "carbon_stereocentres_checked": 11,
+  "heavy_atom_coordinate_error_angstrom": 8.140289677804162e-15,
+  "atom_map": [
+    {
+      "index_0based": 0,
+      "name": "N1",
+      "element": "N",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 1,
+      "name": "C2",
+      "element": "C",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 2,
+      "name": "N3",
+      "element": "N",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 3,
+      "name": "C4",
+      "element": "C",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 4,
+      "name": "C5",
+      "element": "C",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 5,
+      "name": "C6",
+      "element": "C",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 6,
+      "name": "O2",
+      "element": "O",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 7,
+      "name": "O4",
+      "element": "O",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 8,
+      "name": "C1B",
+      "element": "C",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 9,
+      "name": "C2B",
+      "element": "C",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 10,
+      "name": "O2'",
+      "element": "O",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 11,
+      "name": "C3B",
+      "element": "C",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 12,
+      "name": "C4B",
+      "element": "C",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 13,
+      "name": "O4B",
+      "element": "O",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 14,
+      "name": "O3B",
+      "element": "O",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 15,
+      "name": "C5B",
+      "element": "C",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 16,
+      "name": "O5B",
+      "element": "O",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 17,
+      "name": "PA",
+      "element": "P",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 18,
+      "name": "O1A",
+      "element": "O",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 19,
+      "name": "O2A",
+      "element": "O",
+      "formal_charge": -1
+    },
+    {
+      "index_0based": 20,
+      "name": "O3A",
+      "element": "O",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 21,
+      "name": "PB",
+      "element": "P",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 22,
+      "name": "O1B",
+      "element": "O",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 23,
+      "name": "O2B",
+      "element": "O",
+      "formal_charge": -1
+    },
+    {
+      "index_0based": 24,
+      "name": "O1'",
+      "element": "O",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 25,
+      "name": "C1'",
+      "element": "C",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 26,
+      "name": "C2'",
+      "element": "C",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 27,
+      "name": "N2'",
+      "element": "N",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 28,
+      "name": "C7'",
+      "element": "C",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 29,
+      "name": "O7'",
+      "element": "O",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 30,
+      "name": "C8'",
+      "element": "C",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 31,
+      "name": "C3'",
+      "element": "C",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 32,
+      "name": "O3'",
+      "element": "O",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 33,
+      "name": "C4'",
+      "element": "C",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 34,
+      "name": "O4'",
+      "element": "O",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 35,
+      "name": "C5'",
+      "element": "C",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 36,
+      "name": "O5'",
+      "element": "O",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 37,
+      "name": "C6'",
+      "element": "C",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 38,
+      "name": "O6'",
+      "element": "O",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 39,
+      "name": "C18",
+      "element": "C",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 40,
+      "name": "C19",
+      "element": "C",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 41,
+      "name": "O18",
+      "element": "O",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 42,
+      "name": "C20",
+      "element": "C",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 43,
+      "name": "N4",
+      "element": "N",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 44,
+      "name": "C21",
+      "element": "C",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 45,
+      "name": "C22",
+      "element": "C",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 46,
+      "name": "O19",
+      "element": "O",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 47,
+      "name": "O20",
+      "element": "O",
+      "formal_charge": -1
+    },
+    {
+      "index_0based": 48,
+      "name": "C23",
+      "element": "C",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 49,
+      "name": "H1",
+      "element": "H",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 50,
+      "name": "H2",
+      "element": "H",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 51,
+      "name": "H3",
+      "element": "H",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 52,
+      "name": "H4",
+      "element": "H",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 53,
+      "name": "H5",
+      "element": "H",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 54,
+      "name": "H6",
+      "element": "H",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 55,
+      "name": "H7",
+      "element": "H",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 56,
+      "name": "H8",
+      "element": "H",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 57,
+      "name": "H9",
+      "element": "H",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 58,
+      "name": "H10",
+      "element": "H",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 59,
+      "name": "H11",
+      "element": "H",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 60,
+      "name": "H12",
+      "element": "H",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 61,
+      "name": "H13",
+      "element": "H",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 62,
+      "name": "H14",
+      "element": "H",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 63,
+      "name": "H15",
+      "element": "H",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 64,
+      "name": "H16",
+      "element": "H",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 65,
+      "name": "H17",
+      "element": "H",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 66,
+      "name": "H18",
+      "element": "H",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 67,
+      "name": "H19",
+      "element": "H",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 68,
+      "name": "H20",
+      "element": "H",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 69,
+      "name": "H21",
+      "element": "H",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 70,
+      "name": "H22",
+      "element": "H",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 71,
+      "name": "H23",
+      "element": "H",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 72,
+      "name": "H24",
+      "element": "H",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 73,
+      "name": "H25",
+      "element": "H",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 74,
+      "name": "H26",
+      "element": "H",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 75,
+      "name": "H27",
+      "element": "H",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 76,
+      "name": "H28",
+      "element": "H",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 77,
+      "name": "H29",
+      "element": "H",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 78,
+      "name": "H30",
+      "element": "H",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 79,
+      "name": "H31",
+      "element": "H",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 80,
+      "name": "H32",
+      "element": "H",
+      "formal_charge": 0
+    },
+    {
+      "index_0based": 81,
+      "name": "H33",
+      "element": "H",
+      "formal_charge": 0
+    }
+  ],
+  "outputs": {
+    "ligand.sdf": "b854c51e7e89cda9dbd508d5814195278c3dd0faf3062b11d79f2253aa9d3668",
+    "ligand.pdb": "af17265caecffbeeea384b177445faf88f671a7cf4ea17f2b2fee424657cd0c4"
+  },
+  "status": "Chemical model only; MD parameters and partial charges are not assigned",
+  "limitations": [
+    "pH is an annotation, not a prediction of bound-state protonation",
+    "Only carbon stereocentres are checked against CCD R/S labels",
+    "Hydrogen positions require relaxation in the full complex"
+  ]
+}

@@ -1,0 +1,10 @@
+name: murc-md
+channels:
+  - defaults
+dependencies:
+  - ambertools
+  - python=3.11
+  - openmm
+  - pdbfixer
+  - rdkit
+prefix: /home/amp/miniconda3/envs/murc-md
