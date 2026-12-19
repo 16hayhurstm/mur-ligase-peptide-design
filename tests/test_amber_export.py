@@ -100,6 +100,14 @@ def nonbonded_system(
     `charges` gives one charge per particle, in elementary charge; sigma and
     epsilon are fixed, so any difference a test sees in those comes from what
     the test changed. `exceptions` are (i, j, chargeProd, sigma, epsilon).
+
+    **The returned System must be kept alive for as long as any force taken
+    out of it is used.** `System.addForce` hands ownership of the force to the
+    C++ System, which deletes it when the System is collected; a force held
+    past that point is a dangling pointer that reads as whatever now occupies
+    the memory. Use `nonbonded_pair`, which returns both, rather than calling
+    `export.nonbonded_force` on a System this function returned into a
+    temporary.
     """
     system = openmm.System()
     force = openmm.NonbondedForce()
@@ -117,6 +125,19 @@ def nonbonded_system(
     for first, second in constraints:
         system.addConstraint(first, second, 0.1)
     return system
+
+
+def nonbonded_pair(charges, exceptions=(), constraints=(), bonds=()):
+    """Return (system, its NonbondedForce), so the caller holds both.
+
+    Binding the System to a name in the test body is what keeps the force
+    valid. This helper exists so that cannot be forgotten: a test that holds
+    only the force compares freed memory, and freed memory tends to be
+    reoccupied by the next force allocated -- so two deliberately different
+    forces read as identical and a negative control silently passes.
+    """
+    system = nonbonded_system(charges, exceptions, constraints, bonds)
+    return system, export.nonbonded_force(system)
 
 
 @unittest.skipUnless(MD_ENVIRONMENT, SKIP_REASON)
@@ -174,39 +195,58 @@ class ConstrainedHydrogenTests(unittest.TestCase):
         counted = export.hydrogen_bond_terms(
             nonbonded_system(charges=[0.0] * 5), topology
         )
-        # Four of the five atoms are hydrogen: index 0 of each chain is carbon.
+        # Three of the five atoms are hydrogen: index 0 of each chain is
+        # carbon, so chain A contributes two and chain P one.
         self.assertEqual(counted["hydrogen_atoms"], 3)
 
 
 @unittest.skipUnless(MD_ENVIRONMENT, SKIP_REASON)
 class ParticleParameterTests(unittest.TestCase):
-    """Per-atom charges and Lennard-Jones parameters, compared atom by atom."""
+    """Per-atom charges and Lennard-Jones parameters, compared atom by atom.
+
+    Each test binds both Systems to names that live until the comparison has
+    been made; see `nonbonded_pair`.
+    """
 
     def test_identical_forces_agree(self):
-        reference = export.nonbonded_force(nonbonded_system([0.1, -0.2, 0.3]))
-        candidate = export.nonbonded_force(nonbonded_system([0.1, -0.2, 0.3]))
+        reference_system, reference = nonbonded_pair([0.1, -0.2, 0.3])
+        candidate_system, candidate = nonbonded_pair([0.1, -0.2, 0.3])
         comparison = export.compare_particle_parameters(reference, candidate)
         self.assertTrue(comparison["agree"])
         self.assertEqual(comparison["atoms_compared"], 3)
+        self.assertEqual(reference_system.getNumParticles(), 3)
+        self.assertEqual(candidate_system.getNumParticles(), 3)
 
     def test_compensating_charge_errors_are_still_caught(self):
         # The two systems have the same total charge, so a comparison made on
         # the total alone would pass. Atom 0 is 0.1 too high and atom 1 is 0.1
         # too low.
-        reference = export.nonbonded_force(nonbonded_system([0.1, -0.2, 0.3]))
-        candidate = export.nonbonded_force(nonbonded_system([0.2, -0.3, 0.3]))
+        reference_system, reference = nonbonded_pair([0.1, -0.2, 0.3])
+        candidate_system, candidate = nonbonded_pair([0.2, -0.3, 0.3])
         comparison = export.compare_particle_parameters(reference, candidate)
         self.assertFalse(comparison["agree"])
         self.assertEqual(comparison["mismatched_atoms"], 2)
         self.assertAlmostEqual(
             comparison["maximum_charge_difference_elementary"], 0.1, places=7
         )
+        # The two forces must still be distinct objects reading distinct data:
+        # if the reference had been freed and reoccupied by the candidate, the
+        # charges above would read identically and this negative control would
+        # pass by agreeing with itself.
+        self.assertNotEqual(
+            reference.getParticleParameters(0)[0],
+            candidate.getParticleParameters(0)[0],
+        )
+        self.assertEqual(reference_system.getNumParticles(), 3)
+        self.assertEqual(candidate_system.getNumParticles(), 3)
 
     def test_a_subset_is_compared_at_its_offset_in_the_complex(self):
         # The peptide's atom 0 is the complex's atom 1, so the subset agrees
         # only when the offset is applied.
-        reference = export.nonbonded_force(nonbonded_system([0.1, -0.2, 0.3]))
-        subset = export.nonbonded_force(nonbonded_system([-0.2, 0.3]))
+        reference_system, reference = nonbonded_pair([0.1, -0.2, 0.3])
+        subset_system, subset = nonbonded_pair([-0.2, 0.3])
+        self.assertEqual(reference.getNumParticles(), 3)
+        self.assertEqual(subset.getNumParticles(), 2)
         self.assertTrue(
             export.compare_particle_parameters(reference, subset, offset=1)[
                 "agree"
@@ -217,16 +257,106 @@ class ParticleParameterTests(unittest.TestCase):
                 "agree"
             ]
         )
+        self.assertEqual(reference_system.getNumParticles(), 3)
+        self.assertEqual(subset_system.getNumParticles(), 2)
+
+
+@unittest.skipUnless(MD_ENVIRONMENT, SKIP_REASON)
+class ParticleParameterBoundsTests(unittest.TestCase):
+    """The index arithmetic is validated before any parameter is read.
+
+    Without this, an offset past the end of the reference surfaces as OpenMM's
+    own out-of-range assertion from inside the comparison loop, naming a line
+    of NonbondedForce.cpp rather than the mismatch that caused it.
+    """
+
+    def test_a_subset_running_past_the_reference_is_refused(self):
+        # Two particles at offset 1 need three; the reference has two.
+        reference_system, reference = nonbonded_pair([0.1, 0.2])
+        subset_system, subset = nonbonded_pair([0.1, 0.2])
+        with self.assertRaises(export.TopologyExportError) as caught:
+            export.compare_particle_parameters(reference, subset, offset=1)
+        self.assertIn("runs past the end", str(caught.exception))
+        self.assertIn("would need 3", str(caught.exception))
+
+    def test_the_largest_offset_that_still_fits_is_accepted(self):
+        # Boundary: a 2-particle subset at offset 1 of a 3-particle reference
+        # needs exactly 3, which fits.
+        reference_system, reference = nonbonded_pair([0.1, 0.2, 0.3])
+        subset_system, subset = nonbonded_pair([0.2, 0.3])
+        comparison = export.compare_particle_parameters(
+            reference, subset, offset=1
+        )
+        self.assertTrue(comparison["agree"])
+
+    def test_a_negative_offset_is_refused(self):
+        reference_system, reference = nonbonded_pair([0.1, 0.2])
+        subset_system, subset = nonbonded_pair([0.1])
+        with self.assertRaises(export.TopologyExportError) as caught:
+            export.compare_particle_parameters(reference, subset, offset=-1)
+        self.assertIn("negative atom offset", str(caught.exception))
+
+    def test_an_empty_force_is_refused_rather_than_reported_as_agreeing(self):
+        # A comparison of nothing against nothing would report agreement,
+        # which is the most misleading answer available.
+        reference_system, reference = nonbonded_pair([0.1, 0.2])
+        empty_system = openmm.System()
+        empty_force = openmm.NonbondedForce()
+        empty_system.addForce(empty_force)
+        with self.assertRaises(export.TopologyExportError) as caught:
+            export.compare_particle_parameters(reference, empty_force)
+        self.assertIn("no particles", str(caught.exception))
+
+
+@unittest.skipUnless(MD_ENVIRONMENT, SKIP_REASON)
+class ForceOwnershipTests(unittest.TestCase):
+    """A force must describe the system it was taken from.
+
+    `System.addForce` transfers ownership to the C++ System, so a force
+    outliving its System points at freed memory and reads as whatever now
+    occupies it. That cannot be provoked deterministically -- it is undefined
+    behaviour -- so what is tested here is the guard that catches its
+    signature: a particle count that disagrees with the system's.
+    """
+
+    def test_a_force_describing_a_different_number_of_particles_is_refused(self):
+        system = openmm.System()
+        force = openmm.NonbondedForce()
+        for _ in range(3):
+            system.addParticle(1.0 * unit.dalton)
+        force.addParticle(0.1, 0.3, 0.5)  # one particle, not three
+        system.addForce(force)
+        with self.assertRaises(export.TopologyExportError) as caught:
+            export.nonbonded_force(system)
+        message = str(caught.exception)
+        self.assertIn("1 particles but its System has 3", message)
+        self.assertIn("garbage-collected", message)
+
+    def test_a_consistent_force_is_returned(self):
+        system, force = nonbonded_pair([0.1, 0.2, 0.3])
+        self.assertEqual(force.getNumParticles(), system.getNumParticles())
+
+    def test_a_system_with_no_nonbonded_force_is_refused(self):
+        system = openmm.System()
+        system.addParticle(1.0 * unit.dalton)
+        with self.assertRaises(export.TopologyExportError) as caught:
+            export.nonbonded_force(system)
+        self.assertIn("no NonbondedForce", str(caught.exception))
 
 
 @unittest.skipUnless(MD_ENVIRONMENT, SKIP_REASON)
 class ExceptionComparisonTests(unittest.TestCase):
-    """The 1-4 reconstruction that the project record flagged as unresolved."""
+    """The 1-4 reconstruction that the project record flagged as unresolved.
+
+    Each test binds both Systems to names that live until the comparison has
+    been made; see `nonbonded_pair`.
+    """
 
     def scaled(self, charge_product=0.1):
         # One scaled 1-4 pair, carrying a nonzero charge product and epsilon,
-        # and one pure exclusion carrying zeros.
-        return nonbonded_system(
+        # and one pure exclusion carrying zeros. Returns (system, force): the
+        # caller must hold the system.
+        return nonbonded_pair(
             [0.1, -0.2, 0.3, 0.4],
             exceptions=[
                 (0, 3, charge_product, 0.3, 0.25),
@@ -235,10 +365,9 @@ class ExceptionComparisonTests(unittest.TestCase):
         )
 
     def test_an_identical_reconstruction_agrees(self):
-        comparison = export.compare_exceptions(
-            export.nonbonded_force(self.scaled()),
-            export.nonbonded_force(self.scaled()),
-        )
+        reference_system, reference = self.scaled()
+        candidate_system, candidate = self.scaled()
+        comparison = export.compare_exceptions(reference, candidate)
         self.assertTrue(comparison["agree"])
         self.assertEqual(comparison["scaled_one_four_pairs"], 1)
         self.assertEqual(comparison["pure_exclusion_pairs"], 1)
@@ -247,10 +376,16 @@ class ExceptionComparisonTests(unittest.TestCase):
         # 0.1 against 0.0833: the difference a 1.2 divisor applied twice, or
         # not at all, would produce. The counts are identical, so only a
         # parameter comparison catches it.
-        comparison = export.compare_exceptions(
-            export.nonbonded_force(self.scaled(0.1)),
-            export.nonbonded_force(self.scaled(0.0833)),
+        reference_system, reference = self.scaled(0.1)
+        candidate_system, candidate = self.scaled(0.0833)
+        # Both forces must read their own data: if one had been freed and its
+        # memory reoccupied by the other, the two charge products below would
+        # be equal and this negative control would pass vacuously.
+        self.assertNotEqual(
+            reference.getExceptionParameters(0)[2],
+            candidate.getExceptionParameters(0)[2],
         )
+        comparison = export.compare_exceptions(reference, candidate)
         self.assertFalse(comparison["agree"])
         self.assertEqual(comparison["mismatched_pairs"], 1)
         self.assertEqual(comparison["candidate_exceptions"], 2)
@@ -260,10 +395,9 @@ class ExceptionComparisonTests(unittest.TestCase):
         # Lumping the two together could let a comparison pass while every
         # scaled 1-4 interaction was wrong, because the exclusions, which
         # carry zeros, always agree.
-        comparison = export.compare_exceptions(
-            export.nonbonded_force(self.scaled()),
-            export.nonbonded_force(self.scaled()),
-        )
+        reference_system, reference = self.scaled()
+        candidate_system, candidate = self.scaled()
+        comparison = export.compare_exceptions(reference, candidate)
         self.assertEqual(
             comparison["scaled_one_four_pairs"]
             + comparison["pure_exclusion_pairs"],
@@ -271,13 +405,13 @@ class ExceptionComparisonTests(unittest.TestCase):
         )
 
     def test_a_missing_pair_is_reported_on_the_side_it_is_missing_from(self):
-        reference = export.nonbonded_force(self.scaled())
-        candidate = export.nonbonded_force(
-            nonbonded_system(
-                [0.1, -0.2, 0.3, 0.4],
-                exceptions=[(0, 3, 0.1, 0.3, 0.25)],
-            )
+        reference_system, reference = self.scaled()
+        candidate_system, candidate = nonbonded_pair(
+            [0.1, -0.2, 0.3, 0.4],
+            exceptions=[(0, 3, 0.1, 0.3, 0.25)],
         )
+        self.assertEqual(reference.getNumExceptions(), 2)
+        self.assertEqual(candidate.getNumExceptions(), 1)
         comparison = export.compare_exceptions(reference, candidate)
         self.assertFalse(comparison["agree"])
         self.assertEqual(comparison["pairs_only_in_openmm_system"], 1)
@@ -289,13 +423,23 @@ class ExceptionComparisonTests(unittest.TestCase):
     def test_the_pair_order_does_not_decide_whether_pairs_match(self):
         # OpenMM may store an exception as (i, j) or (j, i); the comparison is
         # by unordered pair, or identical exceptions would appear to differ.
-        reference = export.nonbonded_force(
-            nonbonded_system([0.1, 0.2], exceptions=[(0, 1, 0.1, 0.3, 0.25)])
+        reference_system, reference = nonbonded_pair(
+            [0.1, 0.2], exceptions=[(0, 1, 0.1, 0.3, 0.25)]
         )
-        candidate = export.nonbonded_force(
-            nonbonded_system([0.1, 0.2], exceptions=[(1, 0, 0.1, 0.3, 0.25)])
+        candidate_system, candidate = nonbonded_pair(
+            [0.1, 0.2], exceptions=[(1, 0, 0.1, 0.3, 0.25)]
         )
         self.assertTrue(export.compare_exceptions(reference, candidate)["agree"])
+
+    def test_two_empty_exception_lists_are_refused_not_called_agreement(self):
+        # Every molecule in this system has 1-4 pairs. Two empty lists mean
+        # there is nothing to compare, and reporting that as agreement is how
+        # a broken fixture passes a 1-4 check.
+        reference_system, reference = nonbonded_pair([0.1, 0.2])
+        candidate_system, candidate = nonbonded_pair([0.1, 0.2])
+        with self.assertRaises(export.TopologyExportError) as caught:
+            export.compare_exceptions(reference, candidate)
+        self.assertIn("any nonbonded exception", str(caught.exception))
 
 
 class ScaleFactorStub:

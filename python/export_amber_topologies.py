@@ -179,8 +179,33 @@ def total_charge(system: openmm.System) -> float:
 
 
 def nonbonded_force(system: openmm.System) -> openmm.NonbondedForce:
+    """Return the system's NonbondedForce, checked against the system itself.
+
+    **The caller must keep the `System` alive for as long as it uses the
+    returned force.** `System.addForce` transfers ownership of the force to the
+    C++ `System`, which deletes it in its destructor, so a force extracted from
+    a `System` that is then garbage-collected is a dangling pointer. Reading it
+    does not raise: it returns whatever now occupies that memory, which in
+    practice is often the next force allocated, so two comparisons of
+    "different" forces can silently agree.
+
+    The particle count is therefore checked against the system's. A complete
+    system has one nonbonded particle per system particle, so a disagreement
+    means the force does not belong to this system -- which is what a freed
+    force looks like, and the cheapest place to catch it.
+    """
     for force in system.getForces():
         if isinstance(force, openmm.NonbondedForce):
+            if force.getNumParticles() != system.getNumParticles():
+                raise TopologyExportError(
+                    f"The NonbondedForce reports {force.getNumParticles()} "
+                    f"particles but its System has "
+                    f"{system.getNumParticles()}. The force does not describe "
+                    "this system. The usual cause is a force read from a "
+                    "System that has since been garbage-collected: the System "
+                    "owns the force and deletes it, leaving the Python object "
+                    "pointing at freed memory."
+                )
             return force
     raise TopologyExportError("System has no NonbondedForce.")
 
@@ -356,7 +381,36 @@ def compare_particle_parameters(
     `offset` maps a subset's atom indices onto the complex's: the peptide's
     atom 0 is the complex's atom `offset`. Charges are compared atom by atom
     rather than only in total, because two compensating errors sum to zero.
+
+    The index range is validated before anything is read. Without that, an
+    offset that runs past the end of the reference raises OpenMM's own
+    out-of-range assertion from inside the loop, which names a line of
+    NonbondedForce.cpp and not the mismatch that caused it. An empty force is
+    refused outright: a comparison of nothing against nothing would report
+    agreement, which is the most misleading answer available.
+
+    Both forces must outlive this call; see `nonbonded_force`.
     """
+    if offset < 0:
+        raise TopologyExportError(
+            f"A negative atom offset ({offset}) cannot map a subset onto the "
+            "complex."
+        )
+    reference_particles = reference.getNumParticles()
+    candidate_particles = candidate.getNumParticles()
+    if reference_particles == 0 or candidate_particles == 0:
+        raise TopologyExportError(
+            f"Cannot compare a force with no particles (reference "
+            f"{reference_particles}, candidate {candidate_particles}). An "
+            "empty comparison would report agreement."
+        )
+    if offset + candidate_particles > reference_particles:
+        raise TopologyExportError(
+            f"A {candidate_particles}-particle subset at offset {offset} runs "
+            f"past the end of the {reference_particles}-particle reference "
+            f"(it would need {offset + candidate_particles}). The subset does "
+            "not sit where the offset says it does."
+        )
     worst = {"charge": 0.0, "sigma": 0.0, "epsilon": 0.0}
     mismatches: List[Dict[str, object]] = []
     for index in range(candidate.getNumParticles()):
@@ -439,7 +493,22 @@ def compare_exceptions(
     which carry zeros: the two are both exceptions but only the first encodes a
     scale factor, and a comparison that lumped them together could pass while
     every 1-4 interaction was wrong.
+
+    A pair of forces that between them hold no exceptions at all is refused.
+    Every molecule in this system has 1-2, 1-3 and 1-4 pairs, so two empty
+    exception lists are not an agreement about the 1-4 terms but an absence of
+    anything to compare, and they would otherwise be reported as full
+    agreement.
+
+    Both forces must outlive this call; see `nonbonded_force`.
     """
+    if reference.getNumExceptions() == 0 and candidate.getNumExceptions() == 0:
+        raise TopologyExportError(
+            "Neither force holds any nonbonded exception, so there is no 1-4 "
+            "reconstruction to compare. Every molecule in this system has 1-4 "
+            "pairs; two empty exception lists mean these are not the forces "
+            "intended, not that they agree."
+        )
     left = exception_map(reference)
     right = exception_map(candidate)
     only_reference = sorted(set(left) - set(right))
