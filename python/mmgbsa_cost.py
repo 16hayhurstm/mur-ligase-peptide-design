@@ -337,19 +337,34 @@ def cpptraj_script_text(
 
     The box each frame carries is what cpptraj images against; the topology's
     single box serves only where a frame supplies none. That matters because
-    the trajectory ran under NPT, so the volume changed from frame to frame,
-    and `box` is printed into the log so the box in use is on the record
-    rather than assumed.
+    the trajectory ran under NPT, so the volume changed from frame to frame.
+    Nothing in this script sets or alters a box before imaging: cpptraj's
+    `box` command is an action that sets box information rather than a
+    diagnostic, so the boxes are reported instead by `dcd_unit_cells`, which
+    reads them out of the file and can modify nothing.
+
+    The processed trajectory is written with `nobox`, after imaging. By then
+    the original per-frame boxes have done their work, and what follows is a
+    Generalised Born calculation read against non-periodic topologies, for
+    which a box would be wrong.
     """
     return "\n".join([
         f"parm {solvated_topology}",
         f"trajin {input_trajectory}",
-        # Print the box cpptraj actually read, per trajectory, so the box used
-        # for imaging is recorded rather than assumed.
-        "box",
+        # No box-setting action appears before autoimage. cpptraj's `box` is an
+        # action that *sets* box information, not a report, so putting one here
+        # could overwrite the per-frame boxes that imaging depends on. The box
+        # is reported instead by reading the trajectory's own per-frame unit
+        # cells directly; see `dcd_unit_cells`, which cannot modify anything.
         f"autoimage anchor {receptor_mask} fixed {peptide_mask}",
         f"strip {strip_mask}",
-        f"trajout {output_trajectory} {output_format}",
+        # nobox, after imaging: the imaged, solvent-stripped complex is
+        # evaluated by a Generalised Born calculation, which is a continuum
+        # model with no periodic box, and the dry topologies it is read with
+        # are non-periodic. Carrying a box into that would be carrying the
+        # minimum-image convention into a calculation that has no cutoff.
+        # Imaging has already used the original per-frame boxes by this point.
+        f"trajout {output_trajectory} {output_format} nobox",
         f"trajout {reference_pdb} pdb onlyframes 1",
         "run",
         "quit",
@@ -402,6 +417,7 @@ def dcd_frame_count(path: Path) -> Dict[str, object]:
         # is clear, there is one box for the whole trajectory and it is the
         # topology's.
         has_unit_cell = bool(control[10])
+        fixed_atoms = control[8]
         handle.seek(4 + 84 + 4)  # past the first record and its trailing length
 
         title_length = struct.unpack(byte_order + "i", handle.read(4))[0]
@@ -414,6 +430,7 @@ def dcd_frame_count(path: Path) -> Dict[str, object]:
                 "DCD atom count is one 4-byte integer."
             )
         atoms = struct.unpack(byte_order + "i", handle.read(4))[0]
+        header_bytes = handle.tell() + 4  # past the atom count's trailing length
 
     if frames < 1:
         raise MmgbsaCostError(f"{path} reports {frames} frames.")
@@ -428,6 +445,9 @@ def dcd_frame_count(path: Path) -> Dict[str, object]:
         "byte_order": byte_order_label,
         "bytes": path.stat().st_size,
         "has_per_frame_unit_cell": has_unit_cell,
+        "fixed_atoms": int(fixed_atoms),
+        "header_bytes": int(header_bytes),
+        "byte_order_format": byte_order,
         "unit_cell_note": (
             "CHARMM control word 10. Set means every frame carries its own "
             "periodic box, which is what an NPT trajectory needs: the barostat "
@@ -435,6 +455,139 @@ def dcd_frame_count(path: Path) -> Dict[str, object]:
             "wrong for all but the frame it came from."
         ),
         "source": "DCD header, read directly",
+    }
+
+
+def dcd_unit_cells(
+    path: Path, maximum_frames: Optional[int] = None
+) -> Dict[str, object]:
+    """Read each frame's periodic box out of a DCD, without modifying anything.
+
+    This is the box diagnostic, and it is read-only by construction: it opens
+    the file for reading and parses bytes. cpptraj's `box` command is an action
+    that *sets* box information, so it is not a diagnostic and must not appear
+    before imaging; this function is what replaces it.
+
+    The boxes read here are the ones `autoimage` will use. Reporting them
+    before cpptraj runs is how "imaging used the original per-frame boxes"
+    becomes something on the record rather than an assumption.
+
+    Layout, for a DCD with a per-frame unit cell and no fixed atoms: after the
+    header, each frame is a 48-byte unit-cell record followed by three
+    single-precision coordinate records, one per axis, each bracketed by its
+    own 4-byte length. The unit cell holds six doubles in CHARMM's order --
+    `a, cos(gamma), b, cos(beta), cos(alpha), c` -- with lengths in Angstroms,
+    which is what OpenMM's `DCDFile` writes.
+
+    Some writers store the angles in degrees rather than as cosines. A value
+    outside [-1, 1] cannot be a cosine, so it is read as degrees; a value
+    inside is read as a cosine. The interpretation used is recorded rather than
+    assumed, because the ambiguity is in the format and not resolvable from it.
+
+    A trajectory with fixed atoms is declined rather than parsed: only its
+    first frame carries every atom, and mis-parsing would produce plausible
+    wrong boxes instead of an error.
+    """
+    header = dcd_frame_count(path)
+    if not header["has_per_frame_unit_cell"]:
+        return {
+            "unit_cells": None,
+            "frames_read": 0,
+            "reason": (
+                "the trajectory carries no per-frame unit cell (CHARMM "
+                "control word 10 is clear)"
+            ),
+        }
+    if header["fixed_atoms"]:
+        return {
+            "unit_cells": None,
+            "frames_read": 0,
+            "reason": (
+                f"the trajectory declares {header['fixed_atoms']} fixed atoms; "
+                "only its first frame carries every atom, so the frame stride "
+                "is not uniform and was not parsed"
+            ),
+        }
+
+    order = str(header["byte_order_format"])
+    atoms = int(header["atoms"])
+    coordinate_record = 4 + 4 * atoms + 4
+    frame_bytes = (4 + 48 + 4) + 3 * coordinate_record
+    wanted = int(header["frames"])
+    if maximum_frames is not None:
+        wanted = min(wanted, maximum_frames)
+
+    cells: List[Dict[str, object]] = []
+    degrees_used = False
+    with Path(path).open("rb") as handle:
+        for index in range(wanted):
+            offset = int(header["header_bytes"]) + index * frame_bytes
+            handle.seek(offset)
+            marker = handle.read(4)
+            if len(marker) < 4:
+                break
+            length = struct.unpack(order + "i", marker)[0]
+            if length != 48:
+                raise MmgbsaCostError(
+                    f"{path} frame {index + 1} has a {length}-byte unit-cell "
+                    "record; a DCD unit cell is 48 bytes. The frame stride is "
+                    "not what the header describes."
+                )
+            values = struct.unpack(order + "6d", handle.read(48))
+            a, angle_gamma, b, angle_beta, angle_alpha, c = values
+
+            def to_degrees(value: float) -> float:
+                nonlocal degrees_used
+                if -1.0 <= value <= 1.0:
+                    return math.degrees(math.acos(value))
+                degrees_used = True
+                return float(value)
+
+            cells.append({
+                "frame": index + 1,
+                "lengths_angstrom": [float(a), float(b), float(c)],
+                "angles_degrees": [
+                    to_degrees(angle_alpha),
+                    to_degrees(angle_beta),
+                    to_degrees(angle_gamma),
+                ],
+            })
+
+    if not cells:
+        raise MmgbsaCostError(
+            f"{path} declares a per-frame unit cell but none could be read."
+        )
+
+    edges = [cell["lengths_angstrom"] for cell in cells]
+    minimum = [min(edge[axis] for edge in edges) for axis in range(3)]
+    maximum = [max(edge[axis] for edge in edges) for axis in range(3)]
+    varies = any(
+        maximum[axis] - minimum[axis] > BOX_LENGTH_TOLERANCE_ANGSTROM
+        for axis in range(3)
+    )
+    return {
+        "unit_cells": cells,
+        "frames_read": len(cells),
+        "frames_in_file": int(header["frames"]),
+        "first": cells[0],
+        "last": cells[-1],
+        "minimum_edges_angstrom": minimum,
+        "maximum_edges_angstrom": maximum,
+        "edges_vary_between_frames": varies,
+        "angle_interpretation": "degrees" if degrees_used else "cosines",
+        "variation_note": (
+            "An NPT trajectory's box changes with the barostat, so edges that "
+            "vary between frames are expected. Edges that do not vary at all "
+            "would mean either a very short run or a box that is not being "
+            "carried per frame after all."
+            if varies else
+            "The edges do not vary beyond the comparison tolerance. For an NPT "
+            "run that is worth a look: either the run was short enough that the "
+            "volume barely moved, or the per-frame boxes are not what they "
+            "appear to be."
+        ),
+        "source": "DCD per-frame unit-cell records, read directly",
+        "read_only": True,
     }
 
 

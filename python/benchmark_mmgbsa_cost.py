@@ -320,6 +320,21 @@ def process_trajectory(
     )
     script_path.write_text(script)
 
+    # The boxes autoimage will use, read out of the trajectory before cpptraj
+    # is invoked. This is the box diagnostic: cpptraj's own `box` command sets
+    # box information rather than reporting it, so it cannot stand in for this
+    # and must not appear in the script at all.
+    input_unit_cells = mmgbsa_cost.dcd_unit_cells(
+        trajectory["trajectory_path"]
+    )
+    if input_unit_cells["unit_cells"] is None:
+        raise MmgbsaBenchmarkError(
+            "The input trajectory's per-frame boxes could not be read: "
+            f"{input_unit_cells['reason']}. Imaging would then fall back to "
+            "the topology's single box, which an NPT run has made wrong for "
+            "all but one frame."
+        )
+
     started = time.perf_counter()
     finished = subprocess.run(
         [cpptraj, "-i", str(script_path)],
@@ -358,6 +373,15 @@ def process_trajectory(
             "per_frame_unit_cell_in_input": trajectory["header"][
                 "has_per_frame_unit_cell"
             ],
+            "input_unit_cells": input_unit_cells,
+            "diagnostic_note": (
+                "The per-frame boxes were read directly out of the input DCD "
+                "before cpptraj was invoked, which is read-only. cpptraj's "
+                "`box` command is an action that sets box information rather "
+                "than a diagnostic, so no box command appears in the script: "
+                "one before autoimage could overwrite the very boxes imaging "
+                "must use."
+            ),
             "imaging_box_source": (
                 "each frame's own periodic box, as carried by the DCD. The "
                 "trajectory was run under NPT, so the box changes from frame "
@@ -382,6 +406,49 @@ def process_trajectory(
             "the processed trajectory's own DCD header"
         )
         record["atoms_after_strip"] = header["atoms"]
+
+        # Every frame must have survived the imaging and the strip. Losing one
+        # would change the snapshot counts the cost is divided by, and the
+        # strip removes atoms, never frames.
+        if header["frames"] != trajectory["header"]["frames"]:
+            raise MmgbsaBenchmarkError(
+                f"The processed trajectory holds {header['frames']} frames but "
+                f"the input held {trajectory['header']['frames']}. Imaging and "
+                "stripping remove atoms, not frames."
+            )
+        if header["atoms"] >= trajectory["header"]["atoms"]:
+            raise MmgbsaBenchmarkError(
+                f"The processed trajectory holds {header['atoms']} atoms, not "
+                f"fewer than the input's {trajectory['header']['atoms']}. The "
+                "solvent strip removed nothing."
+            )
+
+        # `nobox` must have taken effect: the stripped complex is evaluated by
+        # a Generalised Born calculation against non-periodic topologies, and a
+        # box carried into that would bring the minimum-image convention into a
+        # calculation that has no cutoff. The flag is read from the written
+        # file, because whether cpptraj honoured `nobox` is the question.
+        if header["has_per_frame_unit_cell"]:
+            raise MmgbsaBenchmarkError(
+                f"{processed} still carries a per-frame periodic box although "
+                "it was written with nobox. The Generalised Born calculation "
+                "reads it against non-periodic topologies, which must not "
+                "carry a box."
+            )
+        record["nobox_verified"] = {
+            "per_frame_unit_cell_in_processed": False,
+            "frames_retained": header["frames"],
+            "atoms_after_strip": header["atoms"],
+            "atoms_removed": (
+                trajectory["header"]["atoms"] - header["atoms"]
+            ),
+            "note": (
+                "Read from the written file's own header: the frame count and "
+                "atom count are what imaging and stripping should leave, and "
+                "the unit-cell flag is clear because the trajectory was "
+                "written with nobox after imaging."
+            ),
+        }
     else:
         # Imaging and stripping change no frame count, so the input count is a
         # sound assumption -- but it is an assumption, and it is recorded as
@@ -394,6 +461,12 @@ def process_trajectory(
             "is not DCD, so its own header was not read"
         )
         record["atoms_after_strip"] = None
+        record["nobox_verified"] = None
+        record["nobox_note"] = (
+            "The processed trajectory is not DCD, so neither its retained "
+            "frame and atom counts nor the absence of a periodic box could be "
+            "read back from its own header. This is why DCD is the default."
+        )
 
     if not frame_pdb.is_file():
         raise MmgbsaBenchmarkError(

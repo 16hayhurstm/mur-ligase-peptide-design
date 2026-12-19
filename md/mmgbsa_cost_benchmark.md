@@ -186,6 +186,22 @@ memory:
   rather than surfacing as OpenMM's own out-of-range assertion from inside the
   comparison loop. An empty force is refused outright: a comparison of nothing
   against nothing would report agreement.
+
+  **Sigma is compared wherever it can affect an energy, and only there.** ff14SB
+  carries atom types whose Lennard-Jones well depth is zero — the hydroxyl
+  hydrogen among them. AMBER stores such a type with zero *A* and *B*
+  coefficients, and a radius cannot be recovered from those, so a prmtop round
+  trip returns sigma as zero where OpenMM's force field carried a placeholder
+  of 1 nm. No energy reads that sigma: the Lennard-Jones term is scaled by the
+  well depth, which is zero. The exemption is decided from **the absolute well
+  depth on both sides**, never from the difference between them: two epsilons
+  that differ by nothing may both be 0.5 kJ/mol, in which case a sigma
+  difference changes the interaction and fails. A well depth of zero on one
+  side only is a genuine discrepancy — the atom lost its Lennard-Jones
+  interaction in the conversion — and is failed on the epsilon comparison with
+  its sigma compared too. Atoms with no Lennard-Jones interaction are counted,
+  and those whose sigma differs are listed by residue and atom name, so the
+  claim can be checked against the force field rather than taken on trust.
 - **1–4 interactions.** The unresolved question the project record flagged.
   Each prmtop is reloaded, turned **back** into an OpenMM system with
   `createSystem`, and its nonbonded exceptions compared pair by pair against
@@ -194,10 +210,49 @@ memory:
   carry zeros: a comparison that lumped them together could pass while every
   1–4 interaction was wrong, because the exclusions always agree. Pairs are
   matched unordered, since OpenMM may store an exception either way round.
-- **1–4 scale factors.** SCEE and SCNB are stored per dihedral type, so one
-  wrong entry changes no count. The distinct values are collected and required
-  to be ff14SB's 1.2 and 2.0; AMBER's zero entries, which mark dihedrals whose
-  1–4 pair is counted on another term, are excluded rather than failed.
+
+  Sigma follows the same rule as for the particles: a pair whose well depth is
+  zero on both sides — every pure exclusion, and any pair involving an atom
+  with no Lennard-Jones interaction — contributes no Lennard-Jones energy for
+  any sigma, so its sigma is a placeholder that the two representations write
+  differently. **Pair identity, charge product and well depth stay strict on
+  every pair**, exempt or not: an exclusion that stopped excluding the
+  electrostatics carries a nonzero charge product and fails.
+- **1–4 scale factors, attributed to the dihedrals carrying them.** SCEE and
+  SCNB are stored per dihedral type, so one wrong entry changes no count — and
+  the raw values alone cannot say whether a factor matters. A dihedral computes
+  a 1–4 pair only when it is a proper dihedral whose end atoms are not ignored;
+  AMBER marks the rest — impropers, and the second and later terms of a
+  multi-term or ring-closing dihedral — as contributing no 1–4 pair, and the
+  factor on those is never applied to anything. ParmEd writes `scee=1.0` and
+  `scnb=1e10` on exactly such types.
+
+  So the requirement is checked where it bites: **every dihedral that computes
+  a 1–4 interaction must carry ff14SB's 1.2 and 2.0.** The others are counted
+  and reported *by the factors they carry*, so an anomalous value can be seen
+  to belong to a term that computes nothing. It is not a whitelist: the same
+  `scnb=1e10` on a dihedral that does compute a 1–4 pair fails, and a
+  regression test asserts it. The distinct raw values are still recorded, as
+  description; that record's verdict is not used as a gate.
+
+  A scale factor is a divisor and an exception is the result, so what
+  establishes that the realised 1–4 interactions are right is the exception
+  comparison above, not this one. Both are reported.
+- **Single-point energy, as an independent check.** Every other comparison here
+  reads parameters. This one reads what they produce: the potential energy of
+  the unconstrained dry OpenMM system and of the system rebuilt from the
+  written prmtop, at identical coordinates, term by term — bonds, angles,
+  torsions, nonbonded. It is the check that makes the sigma exemption
+  falsifiable: if a sigma carried on an atom with no well depth did affect the
+  energy, the nonbonded term would differ here. Agreement is a relative
+  1×10⁻⁶ with an absolute floor of 1×10⁻³ kJ/mol, so a term whose energy is
+  near zero is not held to a relative test it cannot pass; this is a new check
+  and replaces no existing tolerance. The Reference platform is used because it
+  is double precision and falls back on nothing, which with no cutoff means an
+  all-pairs evaluation and is not fast. `--no-single-point-energy` skips it,
+  and skipping is recorded as *not verified* rather than as a pass; so is a
+  failure to create the context. It is not a simulation and says nothing about
+  binding.
 - **Complex equals receptor plus peptide.** Atom for atom on name, element and
   residue, and charge by charge at the right index offset — not on counts.
   Their total charges are required to sum to the complex's.
@@ -211,6 +266,13 @@ memory:
 - **Solute correspondence.** The solvated topology's first atoms must be the
   dry complex's atoms in the same order, since the trajectory is indexed by the
   first and the energies by the second.
+
+**Counts are full counts.** Every comparison reports the whole number of
+discrepancies it found, with a separate, truncated list of examples and a flag
+saying when the list was truncated. An earlier version returned the length of
+its own example list as the count, which capped every report at ten whatever
+the real number was — two independent checks reporting exactly ten was what
+gave it away.
 
 ### If validation fails
 
@@ -239,10 +301,9 @@ cpptraj, in this order, which matters:
 
     parm complex_solvated.prmtop
     trajin timed_blocks.dcd
-    box
     autoimage anchor :1-463 fixed :464-471
     strip :WAT,HOH,NA,Na+,CL,Cl-
-    trajout complex_dry_imaged.dcd dcd
+    trajout complex_dry_imaged.dcd dcd nobox
     trajout processed_frame_1.pdb pdb onlyframes 1
 
 **Imaging comes first, and it is not cosmetic.** The trajectory was run under
@@ -262,8 +323,37 @@ which is what OpenMM's `DCDReporter` writes for a periodic system, and
 trajectory without it is refused before any imaging happens**, because
 `autoimage` would not fail — it would quietly image every frame against the one
 box it was given, which is the failure that leaves a peptide in a neighbouring
-periodic image. `box` is printed into the cpptraj log so the box actually used
-is on the record rather than assumed.
+periodic image.
+
+**No box-setting command appears in the script, and the diagnostic is
+read-only.** cpptraj's `box` is an *action that sets* box information, not a
+report; one placed before `autoimage` could overwrite the very per-frame boxes
+imaging must use. So the boxes are reported instead by
+`mmgbsa_cost.dcd_unit_cells`, which reads each frame's 48-byte unit-cell record
+out of the DCD with the standard library and can modify nothing. It runs before
+cpptraj is invoked, and its record — the first and last box, the minimum and
+maximum edges, and whether the edges vary at all, as an NPT trajectory's
+should — is what makes "imaging used the original per-frame boxes" a statement
+on the record rather than an assumption. Angles stored as cosines and angles
+stored in degrees are both handled, and which was found is recorded, because
+the ambiguity is in the format. A trajectory with fixed atoms is declined
+rather than parsed: only its first frame carries every atom, so the frame
+stride is not uniform and a parse would give plausible wrong boxes instead of
+an error.
+
+**The processed trajectory is written with `nobox`, after imaging.** By then
+the original per-frame boxes have done their work. What follows is a
+Generalised Born calculation read against non-periodic topologies, so carrying
+a box into it would carry the minimum-image convention into a calculation that
+has no cutoff. `nobox` comes after `autoimage` and never before: before it,
+the boxes imaging depends on would be gone.
+
+Then the written file is checked against its own header: the frame count must
+equal the input's, since imaging and stripping remove atoms and not frames; the
+atom count must be *smaller* than the input's, or the solvent strip removed
+nothing; and the per-frame unit-cell flag must be clear, because whether
+cpptraj honoured `nobox` is the question and only the file answers it. Each of
+the three is a hard failure.
 
 The masks are generated from the exported topology itself, not from the
 preparation stage's zero-based atom partition, so the one-based conversion is
@@ -368,9 +458,9 @@ the result files.
 
 ## Testing
 
-Run on the Mac, with Gemmi and NumPy and no MD environment — **91 tests**:
+Run on the Mac, with Gemmi and NumPy and no MD environment — **105 tests**:
 
-- `tests/test_mmgbsa_cost.py` (72): the masks and their one-based refusals;
+- `tests/test_mmgbsa_cost.py` (86): the masks and their one-based refusals;
   frame selection, including that the realised count equals the request across
   every combination of up to 40 frames, the refusal to reuse a frame, and the
   nesting of the 5- and 20-snapshot sets; the GB model's refusal of mismatched
@@ -386,8 +476,15 @@ Run on the Mac, with Gemmi and NumPy and no MD environment — **91 tests**:
   system's cubic box at both precisions, nanometre-to-Angstrom conversion, a
   triclinic box's actual angles, the `acos` domain clamp, and the refusal of a
   degenerate, nonfinite or wrong-shaped box; box agreement, including that the
-  `CRYST1` rounding is accepted and a difference ten times larger is not; and
-  the DCD per-frame unit-cell flag.
+  `CRYST1` rounding is accepted and a difference ten times larger is not; the
+  DCD per-frame unit-cell flag; the per-frame unit-cell reader, including that
+  each frame's box is read back as written, that the frame stride is right
+  across twenty frames of a 7,102-atom trajectory, that a varying box is
+  distinguished from an unchanging one, that degrees and cosines are both
+  handled, that fixed atoms and a stride that disagrees with the header are
+  declined rather than mis-parsed, and that reading the boxes leaves the
+  file's digest unchanged; and the generated cpptraj script, including that
+  `nobox` follows imaging and that no box-setting command appears at all.
 - `tests/test_mmgbsa_benchmark_inputs.py` (19): the guards that decide whether
   a timing run may start — refusal of topologies that failed validation, of a
   prmtop replaced after export, of a missing reference PDB, of a trajectory
@@ -395,7 +492,7 @@ Run on the Mac, with Gemmi and NumPy and no MD environment — **91 tests**:
   box, and of an existing output directory, plus the serial-thread environment
   and the CPU allocation record.
 
-Requires the Epicac `murc-md` environment and skips without it — **49 tests**:
+Requires the Epicac `murc-md` environment and skips without it — **79 tests**:
 
 - `tests/test_amber_export.py`: chain contiguity; the constrained-hydrogen
   counts on hand-built systems, including that a constrained system carries
@@ -467,6 +564,14 @@ Then stage 3a, the topology export (CPU, minutes):
       --igb 2 \
       --radius-set mbondi2 \
       --salt-concentration-molar 0.15
+
+The single-point energy comparison is on by default and runs last. It
+evaluates the dry complex twice on the Reference platform with no cutoff, so
+it is all-pairs over about 7,200 atoms and the script will sit there for some
+minutes with nothing to print; `topology_manifest.json` records how long it
+took, under `validation.single_point_energy.seconds`. Add
+`--no-single-point-energy` to skip it, which is recorded as *not verified*
+rather than as a pass.
 
 Check `validated` in the printed summary before going on. If it is `false`,
 read `runs/mmgbsa_topologies_20261219/tleap_alternative.txt` and the

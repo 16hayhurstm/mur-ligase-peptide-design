@@ -30,7 +30,12 @@ import mmgbsa_cost  # noqa: E402
 
 sys.path.insert(0, str(REPOSITORY_ROOT / "tests"))
 
-from test_mmgbsa_cost import write_dcd_header  # noqa: E402
+from test_mmgbsa_cost import write_dcd_with_frames  # noqa: E402
+
+# A small atom count, so a 20-frame fixture stays a few hundred kilobytes. The
+# real system has 61,593 atoms; nothing tested here depends on the number, only
+# on it being larger than the stripped complex's.
+FIXTURE_ATOMS = 500
 
 TOPOLOGY_FILES = (
     "complex_solvated.prmtop",
@@ -96,8 +101,11 @@ def write_throughput_dir(
     """
     throughput_dir = directory / "throughput"
     throughput_dir.mkdir()
-    write_dcd_header(
-        throughput_dir / "timed_blocks.dcd", frames=frames, atoms=61593,
+    # Edges that vary slightly from frame to frame, as an NPT trajectory's do
+    # under the barostat. These are the boxes imaging would use.
+    edges = [(86.751 - index * 0.01,) * 3 for index in range(frames)]
+    write_dcd_with_frames(
+        throughput_dir / "timed_blocks.dcd", edges, atoms=FIXTURE_ATOMS,
         unit_cell=unit_cell,
     )
     (throughput_dir / "throughput_result.json").write_text(json.dumps({
@@ -163,7 +171,7 @@ class TrajectoryBindingTests(unittest.TestCase):
             throughput_dir = write_throughput_dir(Path(directory))
             loaded = cost_benchmark.load_trajectory(throughput_dir, None)
         self.assertEqual(loaded["header"]["frames"], 20)
-        self.assertEqual(loaded["header"]["atoms"], 61593)
+        self.assertEqual(loaded["header"]["atoms"], FIXTURE_ATOMS)
         self.assertTrue(loaded["frames_agree_with_throughput_record"])
         self.assertEqual(loaded["design_id"], "spec_0106")
 

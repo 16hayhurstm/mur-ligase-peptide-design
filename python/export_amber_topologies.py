@@ -103,6 +103,13 @@ SIGMA_TOLERANCE_NANOMETRES = 1.0e-6
 EPSILON_TOLERANCE_KJ_PER_MOL = 1.0e-6
 CHARGE_PRODUCT_TOLERANCE = 1.0e-6
 
+# Below this, a Lennard-Jones well depth is not a small interaction but an
+# absent one. It is a predicate on whether an interaction exists at all, not a
+# comparison tolerance: where a well depth is zero on both sides the energy
+# never reads sigma, so sigma cannot be compared. Twelve orders of magnitude
+# below the shallowest well depth in ff14SB.
+ZERO_EPSILON_KJ_PER_MOL = 1.0e-12
+
 # ff14SB's 1-4 scale factors. AMBER stores the electrostatic factor as SCEE and
 # the van der Waals factor as SCNB, both as divisors. These are the values
 # ff14SB was parameterised with; a prmtop carrying anything else was not
@@ -376,6 +383,7 @@ def compare_particle_parameters(
     candidate: openmm.NonbondedForce,
     offset: int = 0,
     maximum_reported: int = 10,
+    atom_labels: Optional[Sequence[str]] = None,
 ) -> Dict[str, object]:
     """Compare per-atom charge, sigma and epsilon between two nonbonded forces.
 
@@ -389,6 +397,11 @@ def compare_particle_parameters(
     NonbondedForce.cpp and not the mismatch that caused it. An empty force is
     refused outright: a comparison of nothing against nothing would report
     agreement, which is the most misleading answer available.
+
+    Mismatch counts are full counts. The lists of examples are truncated to
+    `maximum_reported`, and `examples_truncated` says when that happened: a
+    count that stopped at the length of its own example list would read as ten
+    discrepancies whatever the real number was.
 
     Both forces must outlive this call; see `nonbonded_force`.
     """
@@ -413,10 +426,18 @@ def compare_particle_parameters(
             "not sit where the offset says it does."
         )
     worst = {"charge": 0.0, "sigma": 0.0, "epsilon": 0.0}
+    worst_sigma_where_compared = 0.0
     mismatches: List[Dict[str, object]] = []
+    mismatched_atoms = 0
+    absent_lennard_jones: List[Dict[str, object]] = []
+    absent_count = 0
+    absent_with_sigma_difference = 0
+    sigma_compared = 0
     for index in range(candidate.getNumParticles()):
         q_c, s_c, e_c = candidate.getParticleParameters(index)
         q_r, s_r, e_r = reference.getParticleParameters(index + offset)
+        epsilon_candidate = e_c.value_in_unit(unit.kilojoule_per_mole)
+        epsilon_reference = e_r.value_in_unit(unit.kilojoule_per_mole)
         deltas = {
             "charge": abs(
                 q_c.value_in_unit(unit.elementary_charge)
@@ -426,34 +447,109 @@ def compare_particle_parameters(
                 s_c.value_in_unit(unit.nanometer)
                 - s_r.value_in_unit(unit.nanometer)
             ),
-            "epsilon": abs(
-                e_c.value_in_unit(unit.kilojoule_per_mole)
-                - e_r.value_in_unit(unit.kilojoule_per_mole)
-            ),
+            "epsilon": abs(epsilon_candidate - epsilon_reference),
         }
         for key, value in deltas.items():
             worst[key] = max(worst[key], value)
-        if (
+
+        # Whether sigma means anything is decided from the absolute well depths
+        # on both sides, never from their difference. Two epsilons that differ
+        # by nothing may both be 0.5 kJ/mol, in which case a sigma difference
+        # changes the interaction, or both be zero, in which case the atom has
+        # no Lennard-Jones interaction at all and sigma is a placeholder the
+        # energy never reads.
+        lennard_jones_absent = (
+            abs(epsilon_reference) <= ZERO_EPSILON_KJ_PER_MOL
+            and abs(epsilon_candidate) <= ZERO_EPSILON_KJ_PER_MOL
+        )
+        if lennard_jones_absent:
+            absent_count += 1
+            if deltas["sigma"] > SIGMA_TOLERANCE_NANOMETRES:
+                absent_with_sigma_difference += 1
+            if (
+                deltas["sigma"] > SIGMA_TOLERANCE_NANOMETRES
+                and len(absent_lennard_jones) < maximum_reported
+            ):
+                entry = {
+                    "index": index,
+                    "reference_epsilon_kj_per_mol": epsilon_reference,
+                    "candidate_epsilon_kj_per_mol": epsilon_candidate,
+                    "reference_sigma_nanometres": s_r.value_in_unit(
+                        unit.nanometer
+                    ),
+                    "candidate_sigma_nanometres": s_c.value_in_unit(
+                        unit.nanometer
+                    ),
+                }
+                if atom_labels is not None and index + offset < len(atom_labels):
+                    entry["atom"] = atom_labels[index + offset]
+                absent_lennard_jones.append(entry)
+        else:
+            sigma_compared += 1
+            worst_sigma_where_compared = max(
+                worst_sigma_where_compared, deltas["sigma"]
+            )
+
+        failed = (
             deltas["charge"] > CHARGE_TOLERANCE
-            or deltas["sigma"] > SIGMA_TOLERANCE_NANOMETRES
             or deltas["epsilon"] > EPSILON_TOLERANCE_KJ_PER_MOL
-        ):
+            or (
+                not lennard_jones_absent
+                and deltas["sigma"] > SIGMA_TOLERANCE_NANOMETRES
+            )
+        )
+        if failed:
+            mismatched_atoms += 1
             if len(mismatches) < maximum_reported:
-                mismatches.append({"index": index, **deltas})
+                entry = {
+                    "index": index,
+                    **deltas,
+                    "reference_epsilon_kj_per_mol": epsilon_reference,
+                    "candidate_epsilon_kj_per_mol": epsilon_candidate,
+                    "lennard_jones_absent_on_both_sides": lennard_jones_absent,
+                }
+                if atom_labels is not None and index + offset < len(atom_labels):
+                    entry["atom"] = atom_labels[index + offset]
+                mismatches.append(entry)
     return {
         "atoms_compared": candidate.getNumParticles(),
         "index_offset": offset,
         "maximum_charge_difference_elementary": worst["charge"],
-        "maximum_sigma_difference_nanometres": worst["sigma"],
         "maximum_epsilon_difference_kj_per_mol": worst["epsilon"],
-        "mismatched_atoms": len(mismatches),
+        "maximum_sigma_difference_where_compared_nanometres": (
+            worst_sigma_where_compared
+        ),
+        "maximum_sigma_difference_any_atom_nanometres": worst["sigma"],
+        "mismatched_atoms": mismatched_atoms,
+        "examples_shown": len(mismatches),
+        "examples_truncated": mismatched_atoms > len(mismatches),
         "first_mismatches": mismatches,
-        "agree": not mismatches,
+        "atoms_with_no_lennard_jones_interaction": absent_count,
+        "atoms_with_no_lennard_jones_and_differing_sigma": (
+            absent_with_sigma_difference
+        ),
+        "first_absent_lennard_jones_with_differing_sigma": absent_lennard_jones,
+        "absent_lennard_jones_examples_truncated": (
+            absent_with_sigma_difference > len(absent_lennard_jones)
+        ),
+        "sigma_compared_on_atoms": sigma_compared,
+        "agree": mismatched_atoms == 0,
         "tolerances": {
             "charge_elementary": CHARGE_TOLERANCE,
             "sigma_nanometres": SIGMA_TOLERANCE_NANOMETRES,
             "epsilon_kj_per_mol": EPSILON_TOLERANCE_KJ_PER_MOL,
+            "zero_epsilon_kj_per_mol": ZERO_EPSILON_KJ_PER_MOL,
         },
+        "sigma_policy": (
+            "Sigma is compared on every atom whose Lennard-Jones well depth is "
+            "nonzero on either side. Where the well depth is zero on both "
+            "sides the atom has no Lennard-Jones interaction, the energy never "
+            "reads sigma, and a difference in it is a difference of "
+            "representation: AMBER stores such a type with zero A and B "
+            "coefficients, from which a radius cannot be recovered, while "
+            "OpenMM's force field carries a placeholder. Those atoms are "
+            "counted and listed rather than passed over silently."
+        ),
     }
 
 
@@ -517,9 +613,14 @@ def compare_exceptions(
     shared = sorted(set(left) & set(right))
 
     mismatches: List[Dict[str, object]] = []
+    mismatched_pairs = 0
     scaled_pairs = 0
     pure_exclusions = 0
+    absent_lennard_jones = 0
+    absent_with_sigma_difference = 0
+    sigma_compared = 0
     worst = {"charge_product": 0.0, "sigma": 0.0, "epsilon": 0.0}
+    worst_sigma_where_compared = 0.0
     for key in shared:
         q_l, s_l, e_l = left[key]
         q_r, s_r, e_r = right[key]
@@ -534,13 +635,48 @@ def compare_exceptions(
         }
         for name, value in deltas.items():
             worst[name] = max(worst[name], value)
-        if (
+
+        # The same rule as for the particles, and for the same reason: sigma
+        # enters the energy only through a nonzero well depth. A pair whose
+        # epsilon is zero on both sides contributes no Lennard-Jones energy for
+        # any sigma whatever, so its sigma is a placeholder. The charge product
+        # is compared strictly either way -- an excluded pair carries zero
+        # charge product and a 1-4 pair carries the scaled one, and both of
+        # those are physical.
+        lennard_jones_absent = (
+            abs(e_l) <= ZERO_EPSILON_KJ_PER_MOL
+            and abs(e_r) <= ZERO_EPSILON_KJ_PER_MOL
+        )
+        if lennard_jones_absent:
+            absent_lennard_jones += 1
+            if deltas["sigma"] > SIGMA_TOLERANCE_NANOMETRES:
+                absent_with_sigma_difference += 1
+        else:
+            sigma_compared += 1
+            worst_sigma_where_compared = max(
+                worst_sigma_where_compared, deltas["sigma"]
+            )
+
+        failed = (
             deltas["charge_product"] > CHARGE_PRODUCT_TOLERANCE
-            or deltas["sigma"] > SIGMA_TOLERANCE_NANOMETRES
             or deltas["epsilon"] > EPSILON_TOLERANCE_KJ_PER_MOL
-        ):
+            or (
+                not lennard_jones_absent
+                and deltas["sigma"] > SIGMA_TOLERANCE_NANOMETRES
+            )
+        )
+        if failed:
+            mismatched_pairs += 1
             if len(mismatches) < maximum_reported:
-                mismatches.append({"pair": list(key), **deltas})
+                mismatches.append({
+                    "pair": list(key),
+                    **deltas,
+                    "reference_epsilon_kj_per_mol": e_l,
+                    "candidate_epsilon_kj_per_mol": e_r,
+                    "reference_charge_product": q_l,
+                    "candidate_charge_product": q_r,
+                    "lennard_jones_absent_on_both_sides": lennard_jones_absent,
+                })
 
     return {
         "reference_exceptions": reference.getNumExceptions(),
@@ -557,12 +693,30 @@ def compare_exceptions(
             list(pair) for pair in only_candidate[:maximum_reported]
         ],
         "maximum_charge_product_difference": worst["charge_product"],
-        "maximum_sigma_difference_nanometres": worst["sigma"],
         "maximum_epsilon_difference_kj_per_mol": worst["epsilon"],
-        "mismatched_pairs": len(mismatches),
+        "maximum_sigma_difference_where_compared_nanometres": (
+            worst_sigma_where_compared
+        ),
+        "maximum_sigma_difference_any_pair_nanometres": worst["sigma"],
+        "pairs_with_no_lennard_jones_interaction": absent_lennard_jones,
+        "pairs_with_no_lennard_jones_and_differing_sigma": (
+            absent_with_sigma_difference
+        ),
+        "sigma_compared_on_pairs": sigma_compared,
+        "mismatched_pairs": mismatched_pairs,
+        "examples_shown": len(mismatches),
+        "examples_truncated": mismatched_pairs > len(mismatches),
         "first_mismatches": mismatches,
         "agree": (
-            not mismatches and not only_reference and not only_candidate
+            mismatched_pairs == 0 and not only_reference and not only_candidate
+        ),
+        "sigma_policy": (
+            "Sigma is compared on every pair whose Lennard-Jones well depth is "
+            "nonzero on either side. A pair with zero well depth on both sides "
+            "contributes no Lennard-Jones energy for any sigma, so its sigma "
+            "is a placeholder and differs between the two representations; "
+            "such pairs are counted rather than passed over. Pair identity, "
+            "charge product and epsilon are compared strictly on every pair."
         ),
         "note": (
             "Compared against the prmtop reloaded and turned back into an "
@@ -602,11 +756,15 @@ def scale_factor_check(parm: AmberParm) -> Dict[str, object]:
         "distinct_scnb": distinct_scnb,
         "expected_scee": FF14SB_SCEE,
         "expected_scnb": FF14SB_SCNB,
+        "all_values_are_ff14sb": bool(scee_ok and scnb_ok),
         "agree": bool(scee_ok and scnb_ok),
         "note": (
-            "AMBER stores SCEE and SCNB as divisors, per dihedral type. Zero "
-            "entries mark dihedrals whose 1-4 pair is counted on another term "
-            "and are excluded from the comparison."
+            "Descriptive. AMBER stores SCEE and SCNB as divisors, per dihedral "
+            "type; zero entries mark dihedrals whose 1-4 pair is counted on "
+            "another term. Values other than ff14SB's 1.2 and 2.0 appear on "
+            "types whose dihedrals compute no 1-4 interaction, so this "
+            "verdict is not used as a gate: see dihedral_one_four_check, "
+            "which attributes each factor to the dihedrals carrying it."
         ),
     }
 
@@ -744,6 +902,274 @@ def periodic_box_record(
     }
 
 
+def dihedral_one_four_check(parm: AmberParm) -> Dict[str, object]:
+    """Classify every dihedral by whether it computes a 1-4 interaction.
+
+    AMBER carries the 1-4 scale factors per dihedral type, and a prmtop written
+    from an OpenMM system legitimately contains types whose factors are not
+    ff14SB's 1.2 and 2.0. That is not a licence to accept any value: it is a
+    statement about *which* dihedrals carry them. A dihedral computes a 1-4
+    pair only when it is a proper dihedral and its end atoms are not ignored.
+    AMBER marks the rest -- the second and later terms of a multi-term
+    dihedral, the dihedrals closing a ring, and the impropers -- as having no
+    1-4 contribution, and the scale factor on those is never applied to
+    anything.
+
+    So the requirement is checked where it bites: **every dihedral that
+    computes a 1-4 interaction must carry ff14SB's factors.** The others are
+    counted and reported by the factors they carry, so an anomalous value can
+    be seen to belong to a term that computes nothing, rather than being
+    whitelisted by its value.
+
+    This is a check on the representation. What establishes that the realised
+    1-4 interactions are right is `compare_exceptions`, which compares each
+    1-4 pair's charge product and well depth against the original OpenMM
+    system's after a round trip through the written file. A scale factor is a
+    divisor; an exception is the result. Both are reported.
+    """
+    dihedrals = getattr(parm, "dihedrals", None)
+    if not dihedrals:
+        raise TopologyExportError(
+            "The reloaded topology exposes no dihedral list, so the 1-4 scale "
+            "factors could not be attributed to the dihedrals carrying them. "
+            "The check cannot be made and must not be assumed to pass."
+        )
+
+    buckets: Dict[str, Dict[str, object]] = {}
+    active_total = 0
+    inactive_total = 0
+    offending = 0
+    examples: List[Dict[str, object]] = []
+    for dihedral in dihedrals:
+        dihedral_type = getattr(dihedral, "type", None)
+        if dihedral_type is None:
+            raise TopologyExportError(
+                "A dihedral in the reloaded topology carries no type, so its "
+                "1-4 scale factors cannot be read."
+            )
+        scee = float(getattr(dihedral_type, "scee"))
+        scnb = float(getattr(dihedral_type, "scnb"))
+        ignore_end = bool(getattr(dihedral, "ignore_end"))
+        improper = bool(getattr(dihedral, "improper"))
+        # A 1-4 interaction is computed on a proper dihedral whose end atoms
+        # are not ignored, and on nothing else.
+        computes_one_four = not ignore_end and not improper
+        if computes_one_four:
+            active_total += 1
+        else:
+            inactive_total += 1
+
+        key = (
+            f"scee={scee:g} scnb={scnb:g} "
+            f"{'computes a 1-4' if computes_one_four else 'no 1-4 computed'}"
+            f"{' (improper)' if improper else ''}"
+            f"{' (end atoms ignored)' if ignore_end else ''}"
+        )
+        bucket = buckets.setdefault(key, {
+            "scee": scee,
+            "scnb": scnb,
+            "computes_one_four": computes_one_four,
+            "improper": improper,
+            "ignore_end": ignore_end,
+            "dihedrals": 0,
+        })
+        bucket["dihedrals"] = int(bucket["dihedrals"]) + 1
+
+        if computes_one_four and (
+            abs(scee - FF14SB_SCEE) > SCALE_FACTOR_TOLERANCE
+            or abs(scnb - FF14SB_SCNB) > SCALE_FACTOR_TOLERANCE
+        ):
+            offending += 1
+            if len(examples) < 10:
+                examples.append({
+                    "scee": scee,
+                    "scnb": scnb,
+                    "atoms": [
+                        getattr(getattr(dihedral, name, None), "idx", None)
+                        for name in ("atom1", "atom2", "atom3", "atom4")
+                    ],
+                })
+
+    return {
+        "dihedrals_total": len(dihedrals),
+        "dihedrals_computing_a_one_four": active_total,
+        "dihedrals_computing_no_one_four": inactive_total,
+        "dihedrals_computing_a_one_four_with_other_factors": offending,
+        "examples_shown": len(examples),
+        "examples_truncated": offending > len(examples),
+        "first_offending_dihedrals": examples,
+        "by_scale_factor": buckets,
+        "expected_scee": FF14SB_SCEE,
+        "expected_scnb": FF14SB_SCNB,
+        "agree": offending == 0,
+        "policy": (
+            "Every dihedral that computes a 1-4 interaction must carry "
+            "ff14SB's scee=1.2 and scnb=2.0. Dihedrals that compute no 1-4 "
+            "pair -- impropers, and the later terms of a multi-term or "
+            "ring-closing dihedral, which AMBER marks with ignored end atoms "
+            "-- may carry any factor, because it is never applied; they are "
+            "counted by the factors they carry rather than accepted by value. "
+            "The realised 1-4 parameters are checked separately, and more "
+            "directly, by compare_exceptions."
+        ),
+    }
+
+
+# Force classes grouped separately for the single-point energy comparison, so a
+# difference can be attributed to a term rather than only to the total. Any
+# class not listed shares the last group.
+ENERGY_FORCE_GROUPS = {
+    "HarmonicBondForce": 0,
+    "HarmonicAngleForce": 1,
+    "PeriodicTorsionForce": 2,
+    "NonbondedForce": 3,
+    "CMMotionRemover": 4,
+}
+OTHER_FORCE_GROUP = 5
+
+# Agreement required of the single-point energies: a relative difference of
+# 1e-6, with an absolute floor so that a term whose energy is near zero is not
+# held to a relative test it cannot pass. This is a new check with no
+# precedent in this module; it does not replace or relax any existing
+# tolerance.
+ENERGY_RELATIVE_TOLERANCE = 1.0e-6
+ENERGY_ABSOLUTE_FLOOR_KJ_PER_MOL = 1.0e-3
+
+
+def single_point_energies(
+    system: openmm.System,
+    positions,
+    platform_name: str = "Reference",
+) -> Dict[str, object]:
+    """Evaluate the potential energy per force class at fixed coordinates.
+
+    Each force class is put in its own group so the energy can be read term by
+    term. Assigning a force group changes bookkeeping only: it does not alter a
+    parameter or an interaction.
+
+    The Reference platform is the default because it is double precision and
+    supports every method used here without falling back. For the dry complex
+    with no cutoff that means an all-pairs evaluation, which is not fast, but
+    it happens once per system.
+    """
+    for force in system.getForces():
+        force.setForceGroup(
+            ENERGY_FORCE_GROUPS.get(
+                force.__class__.__name__, OTHER_FORCE_GROUP
+            )
+        )
+    integrator = openmm.VerletIntegrator(0.001 * unit.picosecond)
+    platform = openmm.Platform.getPlatformByName(platform_name)
+    context = openmm.Context(system, integrator, platform)
+    try:
+        context.setPositions(positions)
+        energies: Dict[str, float] = {}
+        for name, group in ENERGY_FORCE_GROUPS.items():
+            present = any(
+                force.__class__.__name__ == name
+                for force in system.getForces()
+            )
+            if not present:
+                continue
+            state = context.getState(getEnergy=True, groups={group})
+            energies[name] = state.getPotentialEnergy().value_in_unit(
+                unit.kilojoule_per_mole
+            )
+        total = context.getState(getEnergy=True).getPotentialEnergy(
+        ).value_in_unit(unit.kilojoule_per_mole)
+    finally:
+        del context
+        del integrator
+    return {
+        "platform": platform_name,
+        "per_force_kj_per_mol": energies,
+        "total_kj_per_mol": total,
+    }
+
+
+def compare_single_point_energies(
+    reference: Dict[str, object], candidate: Dict[str, object]
+) -> Dict[str, object]:
+    """Compare two single-point energy evaluations term by term.
+
+    This is the independent check. Every other comparison in this module reads
+    parameters; this one reads the energy they produce, at identical
+    coordinates, which is the quantity MM/GBSA will actually evaluate. In
+    particular it is what demonstrates that a sigma carried on an atom with no
+    Lennard-Jones well depth changes nothing: if it did, the nonbonded term
+    would differ here.
+    """
+    reference_terms = dict(reference["per_force_kj_per_mol"])
+    candidate_terms = dict(candidate["per_force_kj_per_mol"])
+    names = sorted(set(reference_terms) | set(candidate_terms))
+    terms: Dict[str, object] = {}
+    disagreeing: List[str] = []
+    for name in names:
+        left = reference_terms.get(name)
+        right = candidate_terms.get(name)
+        if left is None or right is None:
+            terms[name] = {
+                "reference_kj_per_mol": left,
+                "candidate_kj_per_mol": right,
+                "agree": False,
+                "reason": "the term is present in only one of the systems",
+            }
+            disagreeing.append(name)
+            continue
+        difference = abs(left - right)
+        allowed = max(
+            ENERGY_ABSOLUTE_FLOOR_KJ_PER_MOL,
+            ENERGY_RELATIVE_TOLERANCE * max(abs(left), abs(right)),
+        )
+        agree = difference <= allowed
+        terms[name] = {
+            "reference_kj_per_mol": left,
+            "candidate_kj_per_mol": right,
+            "difference_kj_per_mol": difference,
+            "allowed_kj_per_mol": allowed,
+            "agree": agree,
+        }
+        if not agree:
+            disagreeing.append(name)
+
+    total_difference = abs(
+        float(reference["total_kj_per_mol"]) - float(candidate["total_kj_per_mol"])
+    )
+    total_allowed = max(
+        ENERGY_ABSOLUTE_FLOOR_KJ_PER_MOL,
+        ENERGY_RELATIVE_TOLERANCE * max(
+            abs(float(reference["total_kj_per_mol"])),
+            abs(float(candidate["total_kj_per_mol"])),
+        ),
+    )
+    total_agree = total_difference <= total_allowed
+    return {
+        "reference_total_kj_per_mol": reference["total_kj_per_mol"],
+        "candidate_total_kj_per_mol": candidate["total_kj_per_mol"],
+        "total_difference_kj_per_mol": total_difference,
+        "total_allowed_kj_per_mol": total_allowed,
+        "per_force": terms,
+        "disagreeing_terms": disagreeing,
+        "agree": total_agree and not disagreeing,
+        "platforms": {
+            "reference": reference.get("platform"),
+            "candidate": candidate.get("platform"),
+        },
+        "tolerances": {
+            "relative": ENERGY_RELATIVE_TOLERANCE,
+            "absolute_floor_kj_per_mol": ENERGY_ABSOLUTE_FLOOR_KJ_PER_MOL,
+        },
+        "note": (
+            "Single-point potential energies of the unconstrained dry OpenMM "
+            "system and of the system rebuilt from the written prmtop, at "
+            "identical coordinates. An energy comparison reads what the "
+            "parameters produce rather than the parameters themselves, so it "
+            "is independent of every other check here. It is not a simulation "
+            "and says nothing about binding."
+        ),
+    }
+
+
 def write_parm(
     structure: parmed.Structure,
     path: Path,
@@ -830,7 +1256,8 @@ def write_parm(
         "radius_set_recorded": written_set,
         "minimum_radius_angstrom": min(radii),
         "maximum_radius_angstrom": max(radii),
-        "scale_factors": scale_factor_check(reloaded),
+        "one_four_interactions": dihedral_one_four_check(reloaded),
+        "scale_factor_values": scale_factor_check(reloaded),
         "periodic_box": box_check,
     }
 
@@ -1129,12 +1556,21 @@ def export(args: argparse.Namespace) -> Dict[str, object]:
     )
 
     dry_nonbonded = nonbonded_force(dry_system)
+    # Labels for the complex's atoms, so an atom reported as having no
+    # Lennard-Jones interaction can be checked against the force field by name
+    # rather than by index alone.
+    dry_atom_labels = [
+        f"{atom.residue.name}{atom.residue.index + 1}:{atom.name}"
+        f" ({atom.element.symbol if atom.element is not None else '?'})"
+        for atom in dry_topology.atoms()
+    ]
     validation: Dict[str, object] = {
         "dry_complex_atom_identity": compare_signatures(
             atom_signature(dry_topology), parm_atom_signature(dry_parm)
         ),
         "dry_complex_particle_parameters": compare_particle_parameters(
-            dry_nonbonded, nonbonded_force(dry_round_trip_system)
+            dry_nonbonded, nonbonded_force(dry_round_trip_system),
+            atom_labels=dry_atom_labels,
         ),
         "dry_complex_exceptions": compare_exceptions(
             dry_nonbonded, nonbonded_force(dry_round_trip_system)
@@ -1144,7 +1580,8 @@ def export(args: argparse.Namespace) -> Dict[str, object]:
             parm_atom_signature(receptor_parm),
         ),
         "receptor_matches_complex_parameters": compare_particle_parameters(
-            dry_nonbonded, nonbonded_force(receptor_system), offset=0
+            dry_nonbonded, nonbonded_force(receptor_system), offset=0,
+            atom_labels=dry_atom_labels,
         ),
         "peptide_matches_complex_atoms": compare_signatures(
             atom_signature(dry_topology)[len(receptor_indices):],
@@ -1153,6 +1590,7 @@ def export(args: argparse.Namespace) -> Dict[str, object]:
         "peptide_matches_complex_parameters": compare_particle_parameters(
             dry_nonbonded, nonbonded_force(peptide_system),
             offset=len(receptor_indices),
+            atom_labels=dry_atom_labels,
         ),
         "bonded_term_counts": {
             "openmm_export_system": force_term_counts(dry_system),
@@ -1209,16 +1647,69 @@ def export(args: argparse.Namespace) -> Dict[str, object]:
     ):
         if not validation[name]["agree"]:
             failures.append(f"{name} did not agree: {validation[name]}")
+
+    # The independent check: what the parameters produce, rather than the
+    # parameters themselves. Run last, because creating a Context is the only
+    # expensive thing here and because setting force groups on a system should
+    # not precede the comparisons that read it.
+    energy_record: Dict[str, object]
+    if args.single_point_energy:
+        energy_started = time.perf_counter()
+        try:
+            reference_energies = single_point_energies(
+                dry_system, dry_pdb.positions, args.energy_platform
+            )
+            candidate_energies = single_point_energies(
+                dry_round_trip_system, dry_pdb.positions, args.energy_platform
+            )
+            energy_record = compare_single_point_energies(
+                reference_energies, candidate_energies
+            )
+            energy_record["seconds"] = time.perf_counter() - energy_started
+            if not energy_record["agree"]:
+                failures.append(
+                    "single-point energies of the dry complex did not agree "
+                    f"at identical coordinates: {energy_record}"
+                )
+        except Exception as error:  # noqa: BLE001 - recorded, not swallowed
+            energy_record = {
+                "attempted": True,
+                "agree": None,
+                "error": f"{type(error).__name__}: {error}",
+                "seconds": time.perf_counter() - energy_started,
+                "note": (
+                    "The energy comparison could not be evaluated. It is an "
+                    "additional, independent check; its absence leaves the "
+                    "parameter comparisons standing but unconfirmed by an "
+                    "energy. This is recorded as not verified, not as a pass."
+                ),
+            }
+    else:
+        energy_record = {
+            "attempted": False,
+            "agree": None,
+            "note": (
+                "Not requested (--no-single-point-energy). The parameter "
+                "comparisons stand on their own; nothing here confirms them "
+                "against an energy."
+            ),
+        }
+    validation["single_point_energy"] = energy_record
+
     if not charges["agree"]:
         failures.append(f"charges did not agree: {charges}")
     if not counts["agree"]:
         failures.append(f"bonded term counts did not agree: {counts}")
     for role, record in written.items():
-        scale = record.get("scale_factors")
-        if scale is not None and not scale["agree"]:
+        one_four = record.get("one_four_interactions")
+        if one_four is not None and not one_four["agree"]:
+            count = one_four[
+                "dihedrals_computing_a_one_four_with_other_factors"
+            ]
             failures.append(
-                f"{role} prmtop carries 1-4 scale factors that are not "
-                f"ff14SB's: {scale}"
+                f"{role} prmtop has {count} dihedrals that compute a 1-4 "
+                f"interaction with scale factors that are not ff14SB's: "
+                f"{one_four}"
             )
     validation_seconds = time.perf_counter() - validation_started
 
@@ -1439,6 +1930,31 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--salt-concentration-molar", type=float, default=0.15,
         help="Analytic salt screening, matching the preparation stage",
+    )
+    parser.add_argument(
+        "--single-point-energy", dest="single_point_energy",
+        action="store_true", default=True,
+        help=(
+            "Compare the potential energy of the dry OpenMM system and of the "
+            "system rebuilt from the written prmtop, at identical "
+            "coordinates, term by term (default)"
+        ),
+    )
+    parser.add_argument(
+        "--no-single-point-energy", dest="single_point_energy",
+        action="store_false",
+        help=(
+            "Skip the energy comparison. The parameter comparisons then stand "
+            "unconfirmed by an energy; this is recorded"
+        ),
+    )
+    parser.add_argument(
+        "--energy-platform", default="Reference",
+        help=(
+            "OpenMM platform for the energy comparison. Reference is double "
+            "precision and supports every method used here without falling "
+            "back; with no cutoff it evaluates all pairs, so it is not fast"
+        ),
     )
     return parser
 

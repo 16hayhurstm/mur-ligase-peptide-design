@@ -62,6 +62,202 @@ def write_dcd_header(
     return path
 
 
+def write_dcd_with_frames(
+    path: Path,
+    edges_angstrom,
+    atoms: int = 4,
+    byte_order: str = "<",
+    unit_cell: bool = True,
+    fixed_atoms: int = 0,
+    angles_as_degrees: bool = False,
+) -> Path:
+    """Write a DCD with real frames, each carrying the given cubic box.
+
+    `edges_angstrom` gives one (a, b, c) per frame, so the expected per-frame
+    boxes are known by construction rather than from any trajectory writer.
+    The angles are right angles, written as cosines -- which is zero -- unless
+    `angles_as_degrees` is set, which writes 90.0 instead, as some writers do.
+    """
+    frames = len(edges_angstrom)
+    control = [frames, 0, 5000] + [0] * 17
+    control[8] = fixed_atoms
+    control[10] = 1 if unit_cell else 0
+    payload = b"CORD" + struct.pack(byte_order + "20i", *control)
+    title_block = struct.pack(byte_order + "i", 2) + b" " * 160
+    with path.open("wb") as handle:
+        handle.write(struct.pack(byte_order + "i", 84))
+        handle.write(payload)
+        handle.write(struct.pack(byte_order + "i", 84))
+        handle.write(struct.pack(byte_order + "i", len(title_block)))
+        handle.write(title_block)
+        handle.write(struct.pack(byte_order + "i", len(title_block)))
+        handle.write(struct.pack(byte_order + "i", 4))
+        handle.write(struct.pack(byte_order + "i", atoms))
+        handle.write(struct.pack(byte_order + "i", 4))
+        right_angle = 90.0 if angles_as_degrees else 0.0
+        for a, b, c in edges_angstrom:
+            if unit_cell:
+                # CHARMM order: a, cos(gamma), b, cos(beta), cos(alpha), c.
+                handle.write(struct.pack(byte_order + "i", 48))
+                handle.write(struct.pack(
+                    byte_order + "6d",
+                    a, right_angle, b, right_angle, right_angle, c,
+                ))
+                handle.write(struct.pack(byte_order + "i", 48))
+            for _ in range(3):
+                handle.write(struct.pack(byte_order + "i", 4 * atoms))
+                handle.write(struct.pack(
+                    byte_order + f"{atoms}f", *([1.0] * atoms)
+                ))
+                handle.write(struct.pack(byte_order + "i", 4 * atoms))
+    return path
+
+
+class PerFrameUnitCellTests(unittest.TestCase):
+    """Reading each frame's box out of a DCD, which must modify nothing.
+
+    These boxes are the ones `autoimage` uses. cpptraj's `box` command sets box
+    information rather than reporting it, so it cannot serve as a diagnostic
+    here; this reader is what replaces it, and it only ever opens the file for
+    reading.
+    """
+
+    def test_each_frame_box_is_read_back_as_written(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_dcd_with_frames(
+                Path(directory) / "npt.dcd",
+                [(86.751, 86.751, 86.751), (86.500, 86.500, 86.500)],
+            )
+            cells = mmgbsa_cost.dcd_unit_cells(path)
+        self.assertEqual(cells["frames_read"], 2)
+        self.assertAlmostEqual(
+            cells["first"]["lengths_angstrom"][0], 86.751, places=9
+        )
+        self.assertAlmostEqual(
+            cells["last"]["lengths_angstrom"][0], 86.500, places=9
+        )
+        for angle in cells["first"]["angles_degrees"]:
+            self.assertAlmostEqual(angle, 90.0, places=9)
+
+    def test_the_frame_stride_is_right_for_a_longer_trajectory(self):
+        # Twenty frames of 7102 atoms: if the stride were wrong by a single
+        # record, the later boxes would be read out of the coordinates and
+        # would look like plausible nonsense rather than failing.
+        edges = [(86.0 + index * 0.01,) * 3 for index in range(20)]
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_dcd_with_frames(
+                Path(directory) / "long.dcd", edges, atoms=7102
+            )
+            cells = mmgbsa_cost.dcd_unit_cells(path)
+        self.assertEqual(cells["frames_read"], 20)
+        for index, cell in enumerate(cells["unit_cells"]):
+            self.assertAlmostEqual(
+                cell["lengths_angstrom"][0], 86.0 + index * 0.01, places=9
+            )
+
+    def test_a_barostat_changing_the_volume_shows_as_varying_edges(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_dcd_with_frames(
+                Path(directory) / "npt.dcd",
+                [(86.751,) * 3, (86.300,) * 3, (86.900,) * 3],
+            )
+            cells = mmgbsa_cost.dcd_unit_cells(path)
+        self.assertTrue(cells["edges_vary_between_frames"])
+        self.assertAlmostEqual(cells["minimum_edges_angstrom"][0], 86.300)
+        self.assertAlmostEqual(cells["maximum_edges_angstrom"][0], 86.900)
+
+    def test_an_unchanging_box_is_reported_as_not_varying(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_dcd_with_frames(
+                Path(directory) / "nvt.dcd", [(86.751,) * 3] * 3
+            )
+            cells = mmgbsa_cost.dcd_unit_cells(path)
+        self.assertFalse(cells["edges_vary_between_frames"])
+        self.assertIn("worth a look", cells["variation_note"])
+
+    def test_angles_written_as_degrees_are_not_read_as_cosines(self):
+        # 90.0 is not a cosine; reading it as one would be a domain error, and
+        # clamping it would silently give 0 degrees.
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_dcd_with_frames(
+                Path(directory) / "degrees.dcd", [(86.751,) * 3],
+                angles_as_degrees=True,
+            )
+            cells = mmgbsa_cost.dcd_unit_cells(path)
+        self.assertEqual(cells["angle_interpretation"], "degrees")
+        for angle in cells["first"]["angles_degrees"]:
+            self.assertAlmostEqual(angle, 90.0, places=9)
+
+    def test_cosine_angles_are_recorded_as_such(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_dcd_with_frames(
+                Path(directory) / "cos.dcd", [(86.751,) * 3]
+            )
+            cells = mmgbsa_cost.dcd_unit_cells(path)
+        self.assertEqual(cells["angle_interpretation"], "cosines")
+
+    def test_only_the_requested_number_of_frames_is_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_dcd_with_frames(
+                Path(directory) / "npt.dcd", [(86.0,) * 3] * 20
+            )
+            cells = mmgbsa_cost.dcd_unit_cells(path, maximum_frames=5)
+        self.assertEqual(cells["frames_read"], 5)
+        self.assertEqual(cells["frames_in_file"], 20)
+
+    def test_a_trajectory_without_a_per_frame_box_is_declined(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_dcd_with_frames(
+                Path(directory) / "nobox.dcd", [(86.0,) * 3],
+                unit_cell=False,
+            )
+            cells = mmgbsa_cost.dcd_unit_cells(path)
+        self.assertIsNone(cells["unit_cells"])
+        self.assertIn("control word 10", cells["reason"])
+
+    def test_a_trajectory_with_fixed_atoms_is_declined_not_mis_parsed(self):
+        # Only the first frame of a fixed-atom DCD carries every atom, so the
+        # stride is not uniform. Parsing it anyway would give plausible wrong
+        # boxes instead of an error.
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_dcd_with_frames(
+                Path(directory) / "fixed.dcd", [(86.0,) * 3], fixed_atoms=12,
+            )
+            cells = mmgbsa_cost.dcd_unit_cells(path)
+        self.assertIsNone(cells["unit_cells"])
+        self.assertIn("fixed atoms", cells["reason"])
+
+    def test_a_frame_stride_that_does_not_match_the_header_is_refused(self):
+        # The header says 4 atoms, the frames were written for 8: the second
+        # frame's unit-cell record then lands inside the first frame's
+        # coordinates and is not 48 bytes.
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_dcd_with_frames(
+                Path(directory) / "mismatched.dcd",
+                [(86.0,) * 3, (86.1,) * 3], atoms=8,
+            )
+            data = bytearray(path.read_bytes())
+            # Rewrite the header's atom count to 4, leaving the frames alone.
+            struct.pack_into("<i", data, 108 + 164 - 4, 4)
+            path.write_bytes(bytes(data))
+            with self.assertRaises(mmgbsa_cost.MmgbsaCostError) as caught:
+                mmgbsa_cost.dcd_unit_cells(path)
+        self.assertIn("unit-cell record", str(caught.exception))
+
+    def test_reading_the_boxes_does_not_change_the_file(self):
+        # The whole point of replacing cpptraj's `box` action: the diagnostic
+        # must not be able to modify what it reports on.
+        import hashlib
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_dcd_with_frames(
+                Path(directory) / "npt.dcd", [(86.751,) * 3, (86.5,) * 3]
+            )
+            before = hashlib.sha256(path.read_bytes()).hexdigest()
+            mmgbsa_cost.dcd_unit_cells(path)
+            after = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.assertEqual(before, after)
+
+
 class MaskTests(unittest.TestCase):
     """The masks handed to cpptraj and to MMPBSA.py."""
 
@@ -248,6 +444,60 @@ class InputGenerationTests(unittest.TestCase):
             strip_mask=":WAT",
         )
         self.assertIn("autoimage anchor :1-463 fixed :464-471", text)
+
+    def test_the_processed_trajectory_is_written_with_nobox(self):
+        # After imaging. The imaged, stripped complex is evaluated by GB
+        # against non-periodic topologies, so it must carry no box.
+        text = mmgbsa_cost.cpptraj_script_text(
+            solvated_topology="t.prmtop",
+            input_trajectory="in.dcd",
+            output_trajectory="out.dcd",
+            output_format="dcd",
+            reference_pdb="frame.pdb",
+            receptor_mask=":1-463",
+            peptide_mask=":464-471",
+            strip_mask=":WAT",
+        )
+        self.assertIn("trajout out.dcd dcd nobox", text)
+
+    def test_nobox_comes_after_imaging_not_before(self):
+        # nobox before autoimage would throw away the per-frame boxes imaging
+        # depends on, which is the whole error this ordering prevents.
+        text = mmgbsa_cost.cpptraj_script_text(
+            solvated_topology="t.prmtop",
+            input_trajectory="in.dcd",
+            output_trajectory="out.dcd",
+            output_format="dcd",
+            reference_pdb="frame.pdb",
+            receptor_mask=":1-463",
+            peptide_mask=":464-471",
+            strip_mask=":WAT",
+        )
+        lines = text.splitlines()
+        autoimage = next(i for i, line in enumerate(lines) if "autoimage" in line)
+        nobox = next(i for i, line in enumerate(lines) if "nobox" in line)
+        self.assertLess(autoimage, nobox)
+
+    def test_no_box_setting_action_precedes_imaging(self):
+        # cpptraj's `box` is an action that SETS box information, not a
+        # report. One before autoimage could overwrite the per-frame boxes
+        # that imaging must use, so no bare box command may appear at all.
+        text = mmgbsa_cost.cpptraj_script_text(
+            solvated_topology="t.prmtop",
+            input_trajectory="in.dcd",
+            output_trajectory="out.dcd",
+            output_format="dcd",
+            reference_pdb="frame.pdb",
+            receptor_mask=":1-463",
+            peptide_mask=":464-471",
+            strip_mask=":WAT",
+        )
+        commands = [line.split()[0] for line in text.splitlines() if line.strip()]
+        self.assertNotIn("box", commands)
+        self.assertEqual(
+            commands, ["parm", "trajin", "autoimage", "strip", "trajout",
+                       "trajout", "run", "quit"],
+        )
 
     def test_cpptraj_writes_a_one_frame_pdb_for_the_atom_check(self):
         text = mmgbsa_cost.cpptraj_script_text(

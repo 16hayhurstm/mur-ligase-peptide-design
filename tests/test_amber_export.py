@@ -100,6 +100,7 @@ def split_chain_topology() -> "app.Topology":
 
 def nonbonded_system(
     charges, exceptions=(), constraints=(), bonds=(),
+    sigmas=None, epsilons=None,
 ) -> "openmm.System":
     """Build a minimal system with a NonbondedForce and optional bonded terms.
 
@@ -117,9 +118,13 @@ def nonbonded_system(
     """
     system = openmm.System()
     force = openmm.NonbondedForce()
-    for charge in charges:
+    for index, charge in enumerate(charges):
         system.addParticle(1.0 * unit.dalton)
-        force.addParticle(charge, 0.3, 0.5)
+        force.addParticle(
+            charge,
+            0.3 if sigmas is None else sigmas[index],
+            0.5 if epsilons is None else epsilons[index],
+        )
     for first, second, charge_product, sigma, epsilon in exceptions:
         force.addException(first, second, charge_product, sigma, epsilon)
     system.addForce(force)
@@ -133,7 +138,10 @@ def nonbonded_system(
     return system
 
 
-def nonbonded_pair(charges, exceptions=(), constraints=(), bonds=()):
+def nonbonded_pair(
+    charges, exceptions=(), constraints=(), bonds=(),
+    sigmas=None, epsilons=None,
+):
     """Return (system, its NonbondedForce), so the caller holds both.
 
     Binding the System to a name in the test body is what keeps the force
@@ -142,7 +150,9 @@ def nonbonded_pair(charges, exceptions=(), constraints=(), bonds=()):
     reoccupied by the next force allocated -- so two deliberately different
     forces read as identical and a negative control silently passes.
     """
-    system = nonbonded_system(charges, exceptions, constraints, bonds)
+    system = nonbonded_system(
+        charges, exceptions, constraints, bonds, sigmas, epsilons
+    )
     return system, export.nonbonded_force(system)
 
 
@@ -834,3 +844,479 @@ class TleapProposalTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(MD_ENVIRONMENT, SKIP_REASON)
+class ZeroLennardJonesSigmaTests(unittest.TestCase):
+    """Sigma on an atom that has no Lennard-Jones interaction.
+
+    ff14SB carries types whose well depth is zero -- the hydroxyl hydrogen
+    among them. AMBER stores such a type with zero A and B coefficients, from
+    which no radius can be recovered, so a prmtop round trip returns sigma as
+    zero where OpenMM's force field carried a placeholder of 1 nm. No energy
+    reads that sigma. These tests fix the boundary: a difference where the well
+    depth is zero on *both* sides passes, and a difference anywhere else does
+    not.
+    """
+
+    def test_a_sigma_difference_passes_only_where_both_well_depths_are_zero(
+        self,
+    ):
+        reference_system, reference = nonbonded_pair(
+            [0.1, -0.1], sigmas=[1.0, 0.3], epsilons=[0.0, 0.5],
+        )
+        candidate_system, candidate = nonbonded_pair(
+            [0.1, -0.1], sigmas=[0.0, 0.3], epsilons=[0.0, 0.5],
+        )
+        self.assertIsNotNone(reference_system)
+        self.assertIsNotNone(candidate_system)
+        comparison = export.compare_particle_parameters(reference, candidate)
+        self.assertTrue(comparison["agree"])
+        self.assertEqual(comparison["atoms_with_no_lennard_jones_interaction"], 1)
+        self.assertEqual(
+            comparison["atoms_with_no_lennard_jones_and_differing_sigma"], 1
+        )
+        self.assertEqual(comparison["sigma_compared_on_atoms"], 1)
+        # The difference is still on the record, under its own name.
+        self.assertAlmostEqual(
+            comparison["maximum_sigma_difference_any_atom_nanometres"], 1.0
+        )
+        self.assertAlmostEqual(
+            comparison["maximum_sigma_difference_where_compared_nanometres"],
+            0.0,
+        )
+
+    def test_a_sigma_difference_on_an_interacting_atom_still_fails(self):
+        # The same difference, on an atom whose well depth is nonzero. This is
+        # the case the exemption must not reach.
+        reference_system, reference = nonbonded_pair(
+            [0.1, -0.1], sigmas=[1.0, 0.3], epsilons=[0.5, 0.5],
+        )
+        candidate_system, candidate = nonbonded_pair(
+            [0.1, -0.1], sigmas=[0.0, 0.3], epsilons=[0.5, 0.5],
+        )
+        self.assertIsNotNone(reference_system)
+        self.assertIsNotNone(candidate_system)
+        comparison = export.compare_particle_parameters(reference, candidate)
+        self.assertFalse(comparison["agree"])
+        self.assertEqual(comparison["mismatched_atoms"], 1)
+        self.assertEqual(comparison["atoms_with_no_lennard_jones_interaction"], 0)
+        self.assertFalse(
+            comparison["first_mismatches"][0][
+                "lennard_jones_absent_on_both_sides"
+            ]
+        )
+
+    def test_a_well_depth_zero_on_one_side_only_is_not_exempt(self):
+        # The decision is made from the absolute well depths on both sides. An
+        # atom that lost its Lennard-Jones interaction in the conversion is a
+        # genuine discrepancy, and its sigma is compared as well.
+        reference_system, reference = nonbonded_pair(
+            [0.1], sigmas=[1.0], epsilons=[0.5],
+        )
+        candidate_system, candidate = nonbonded_pair(
+            [0.1], sigmas=[0.0], epsilons=[0.0],
+        )
+        self.assertIsNotNone(reference_system)
+        self.assertIsNotNone(candidate_system)
+        comparison = export.compare_particle_parameters(reference, candidate)
+        self.assertFalse(comparison["agree"])
+        self.assertEqual(comparison["atoms_with_no_lennard_jones_interaction"], 0)
+        self.assertEqual(comparison["sigma_compared_on_atoms"], 1)
+        mismatch = comparison["first_mismatches"][0]
+        self.assertAlmostEqual(mismatch["reference_epsilon_kj_per_mol"], 0.5)
+        self.assertAlmostEqual(mismatch["candidate_epsilon_kj_per_mol"], 0.0)
+
+    def test_the_absolute_well_depths_are_recorded_not_only_the_difference(
+        self,
+    ):
+        # Two equal well depths give a difference of zero whatever they are.
+        # Only the absolute values distinguish "no interaction" from "an
+        # interaction whose radius is wrong", so both are reported.
+        reference_system, reference = nonbonded_pair(
+            [0.1], sigmas=[1.0], epsilons=[0.5],
+        )
+        candidate_system, candidate = nonbonded_pair(
+            [0.1], sigmas=[0.5], epsilons=[0.5],
+        )
+        self.assertIsNotNone(reference_system)
+        self.assertIsNotNone(candidate_system)
+        comparison = export.compare_particle_parameters(reference, candidate)
+        self.assertFalse(comparison["agree"])
+        mismatch = comparison["first_mismatches"][0]
+        self.assertAlmostEqual(mismatch["epsilon"], 0.0)
+        self.assertAlmostEqual(mismatch["reference_epsilon_kj_per_mol"], 0.5)
+        self.assertAlmostEqual(mismatch["candidate_epsilon_kj_per_mol"], 0.5)
+
+    def test_a_charge_error_on_a_zero_well_depth_atom_is_still_caught(self):
+        # The exemption covers sigma and nothing else.
+        reference_system, reference = nonbonded_pair(
+            [0.1], sigmas=[1.0], epsilons=[0.0],
+        )
+        candidate_system, candidate = nonbonded_pair(
+            [0.2], sigmas=[0.0], epsilons=[0.0],
+        )
+        self.assertIsNotNone(reference_system)
+        self.assertIsNotNone(candidate_system)
+        comparison = export.compare_particle_parameters(reference, candidate)
+        self.assertFalse(comparison["agree"])
+        self.assertAlmostEqual(
+            comparison["maximum_charge_difference_elementary"], 0.1
+        )
+
+
+@unittest.skipUnless(MD_ENVIRONMENT, SKIP_REASON)
+class MismatchCountTests(unittest.TestCase):
+    """Counts are full counts; the example lists are what is truncated."""
+
+    def test_the_atom_count_is_not_the_length_of_its_example_list(self):
+        charges = [0.1] * 25
+        reference_system, reference = nonbonded_pair(charges)
+        candidate_system, candidate = nonbonded_pair([0.9] * 25)
+        self.assertIsNotNone(reference_system)
+        self.assertIsNotNone(candidate_system)
+        comparison = export.compare_particle_parameters(
+            reference, candidate, maximum_reported=10
+        )
+        self.assertEqual(comparison["mismatched_atoms"], 25)
+        self.assertEqual(comparison["examples_shown"], 10)
+        self.assertTrue(comparison["examples_truncated"])
+        self.assertEqual(len(comparison["first_mismatches"]), 10)
+
+    def test_an_untruncated_list_is_not_marked_truncated(self):
+        reference_system, reference = nonbonded_pair([0.1, 0.1, 0.1])
+        candidate_system, candidate = nonbonded_pair([0.9, 0.9, 0.1])
+        self.assertIsNotNone(reference_system)
+        self.assertIsNotNone(candidate_system)
+        comparison = export.compare_particle_parameters(
+            reference, candidate, maximum_reported=10
+        )
+        self.assertEqual(comparison["mismatched_atoms"], 2)
+        self.assertEqual(comparison["examples_shown"], 2)
+        self.assertFalse(comparison["examples_truncated"])
+
+    def test_the_exception_count_is_not_the_length_of_its_example_list(self):
+        pairs = [(0, index, 0.4, 0.3, 0.5) for index in range(1, 26)]
+        altered = [(0, index, 0.9, 0.3, 0.5) for index in range(1, 26)]
+        reference_system, reference = nonbonded_pair([0.1] * 26, pairs)
+        candidate_system, candidate = nonbonded_pair([0.1] * 26, altered)
+        self.assertIsNotNone(reference_system)
+        self.assertIsNotNone(candidate_system)
+        comparison = export.compare_exceptions(
+            reference, candidate, maximum_reported=10
+        )
+        self.assertEqual(comparison["mismatched_pairs"], 25)
+        self.assertEqual(comparison["examples_shown"], 10)
+        self.assertTrue(comparison["examples_truncated"])
+
+    def test_an_atom_label_identifies_the_atom_when_one_is_given(self):
+        reference_system, reference = nonbonded_pair([0.1])
+        candidate_system, candidate = nonbonded_pair([0.9])
+        self.assertIsNotNone(reference_system)
+        self.assertIsNotNone(candidate_system)
+        comparison = export.compare_particle_parameters(
+            reference, candidate, atom_labels=["SER12:HG (H)"]
+        )
+        self.assertEqual(
+            comparison["first_mismatches"][0]["atom"], "SER12:HG (H)"
+        )
+
+
+@unittest.skipUnless(MD_ENVIRONMENT, SKIP_REASON)
+class ExceptionZeroLennardJonesTests(unittest.TestCase):
+    """The same rule for exceptions, with pair identity and charge kept strict."""
+
+    def test_a_pure_exclusions_sigma_may_differ(self):
+        # A pure exclusion carries zero charge product and zero well depth, so
+        # it contributes nothing for any sigma. OpenMM's force field and a
+        # prmtop round trip record different placeholders for it.
+        reference_system, reference = nonbonded_pair(
+            [0.1, 0.2], [(0, 1, 0.0, 1.0, 0.0)]
+        )
+        candidate_system, candidate = nonbonded_pair(
+            [0.1, 0.2], [(0, 1, 0.0, 0.5, 0.0)]
+        )
+        self.assertIsNotNone(reference_system)
+        self.assertIsNotNone(candidate_system)
+        comparison = export.compare_exceptions(reference, candidate)
+        self.assertTrue(comparison["agree"])
+        self.assertEqual(comparison["pure_exclusion_pairs"], 1)
+        self.assertEqual(
+            comparison["pairs_with_no_lennard_jones_interaction"], 1
+        )
+        self.assertEqual(comparison["sigma_compared_on_pairs"], 0)
+        self.assertAlmostEqual(
+            comparison["maximum_sigma_difference_any_pair_nanometres"], 0.5
+        )
+
+    def test_a_scaled_one_four_pairs_sigma_is_compared(self):
+        # A 1-4 pair with a nonzero well depth does read its sigma, so a
+        # difference in it changes the interaction and must fail.
+        reference_system, reference = nonbonded_pair(
+            [0.1, 0.2], [(0, 1, 0.01, 0.3, 0.25)]
+        )
+        candidate_system, candidate = nonbonded_pair(
+            [0.1, 0.2], [(0, 1, 0.01, 0.4, 0.25)]
+        )
+        self.assertIsNotNone(reference_system)
+        self.assertIsNotNone(candidate_system)
+        comparison = export.compare_exceptions(reference, candidate)
+        self.assertFalse(comparison["agree"])
+        self.assertEqual(comparison["mismatched_pairs"], 1)
+        self.assertEqual(comparison["sigma_compared_on_pairs"], 1)
+        self.assertAlmostEqual(
+            comparison["maximum_sigma_difference_where_compared_nanometres"],
+            0.1,
+        )
+
+    def test_a_charge_product_error_on_an_excluded_pair_is_still_caught(self):
+        # Charge product is compared strictly whatever the well depth is: an
+        # exclusion that stopped excluding the electrostatics is a real error.
+        reference_system, reference = nonbonded_pair(
+            [0.1, 0.2], [(0, 1, 0.0, 1.0, 0.0)]
+        )
+        candidate_system, candidate = nonbonded_pair(
+            [0.1, 0.2], [(0, 1, 0.02, 0.5, 0.0)]
+        )
+        self.assertIsNotNone(reference_system)
+        self.assertIsNotNone(candidate_system)
+        comparison = export.compare_exceptions(reference, candidate)
+        self.assertFalse(comparison["agree"])
+        self.assertAlmostEqual(
+            comparison["maximum_charge_product_difference"], 0.02
+        )
+
+    def test_a_missing_pair_is_still_reported_when_sigma_is_exempt(self):
+        # The exemption must not weaken the pair-identity comparison.
+        reference_system, reference = nonbonded_pair(
+            [0.1, 0.2, 0.3], [(0, 1, 0.0, 1.0, 0.0), (0, 2, 0.0, 1.0, 0.0)]
+        )
+        candidate_system, candidate = nonbonded_pair(
+            [0.1, 0.2, 0.3], [(0, 1, 0.0, 0.5, 0.0)]
+        )
+        self.assertIsNotNone(reference_system)
+        self.assertIsNotNone(candidate_system)
+        comparison = export.compare_exceptions(reference, candidate)
+        self.assertFalse(comparison["agree"])
+        self.assertEqual(comparison["pairs_only_in_openmm_system"], 1)
+
+
+class DihedralTypeStub:
+    """The scale factors a dihedral type carries."""
+
+    def __init__(self, scee, scnb):
+        self.scee = scee
+        self.scnb = scnb
+
+
+class AtomStub:
+    def __init__(self, idx):
+        self.idx = idx
+
+
+class DihedralStub:
+    """A dihedral, with the two flags that decide whether it computes a 1-4."""
+
+    def __init__(self, scee, scnb, ignore_end=False, improper=False, first=0):
+        self.type = DihedralTypeStub(scee, scnb)
+        self.ignore_end = ignore_end
+        self.improper = improper
+        self.atom1 = AtomStub(first)
+        self.atom2 = AtomStub(first + 1)
+        self.atom3 = AtomStub(first + 2)
+        self.atom4 = AtomStub(first + 3)
+
+
+class DihedralParmStub:
+    def __init__(self, dihedrals):
+        self.dihedrals = list(dihedrals)
+
+
+@unittest.skipUnless(MD_ENVIRONMENT, SKIP_REASON)
+class DihedralOneFourTests(unittest.TestCase):
+    """Which dihedrals the anomalous scale factors belong to.
+
+    ParmEd writes `scee=1.0` and `scnb=1e10` on dihedral types whose 1-4 pair
+    is accounted for elsewhere. The requirement is checked where it applies:
+    every dihedral that *computes* a 1-4 interaction must carry ff14SB's
+    factors. A value is never accepted because it is one of those two numbers.
+    """
+
+    def test_ff14sb_factors_on_every_active_dihedral_agree(self):
+        check = export.dihedral_one_four_check(DihedralParmStub([
+            DihedralStub(1.2, 2.0),
+            DihedralStub(1.2, 2.0, first=4),
+        ]))
+        self.assertTrue(check["agree"])
+        self.assertEqual(check["dihedrals_computing_a_one_four"], 2)
+        self.assertEqual(check["dihedrals_computing_no_one_four"], 0)
+
+    def test_an_anomalous_factor_on_an_ignored_end_dihedral_agrees(self):
+        # The second term of a multi-term dihedral: AMBER marks its end atoms
+        # ignored, so the factor is never applied to a 1-4 pair.
+        check = export.dihedral_one_four_check(DihedralParmStub([
+            DihedralStub(1.2, 2.0),
+            DihedralStub(1.0, 1.0e10, ignore_end=True, first=4),
+        ]))
+        self.assertTrue(check["agree"])
+        self.assertEqual(check["dihedrals_computing_a_one_four"], 1)
+        self.assertEqual(check["dihedrals_computing_no_one_four"], 1)
+
+    def test_an_anomalous_factor_on_an_improper_agrees(self):
+        check = export.dihedral_one_four_check(DihedralParmStub([
+            DihedralStub(1.2, 2.0),
+            DihedralStub(1.0, 1.0, improper=True, first=4),
+        ]))
+        self.assertTrue(check["agree"])
+
+    def test_the_same_factor_on_an_active_dihedral_fails(self):
+        # The identical values, on a dihedral that does compute a 1-4 pair.
+        # This is what stops the check from being a whitelist of numbers.
+        check = export.dihedral_one_four_check(DihedralParmStub([
+            DihedralStub(1.2, 2.0),
+            DihedralStub(1.0, 1.0e10, first=4),
+        ]))
+        self.assertFalse(check["agree"])
+        self.assertEqual(
+            check["dihedrals_computing_a_one_four_with_other_factors"], 1
+        )
+        self.assertEqual(
+            check["first_offending_dihedrals"][0]["atoms"], [4, 5, 6, 7]
+        )
+
+    def test_a_wrong_electrostatic_factor_alone_fails(self):
+        check = export.dihedral_one_four_check(DihedralParmStub([
+            DihedralStub(1.0, 2.0),
+        ]))
+        self.assertFalse(check["agree"])
+
+    def test_a_wrong_van_der_waals_factor_alone_fails(self):
+        check = export.dihedral_one_four_check(DihedralParmStub([
+            DihedralStub(1.2, 1.0),
+        ]))
+        self.assertFalse(check["agree"])
+
+    def test_the_factors_are_reported_by_the_dihedrals_carrying_them(self):
+        check = export.dihedral_one_four_check(DihedralParmStub([
+            DihedralStub(1.2, 2.0),
+            DihedralStub(1.2, 2.0, first=4),
+            DihedralStub(1.0, 1.0e10, ignore_end=True, first=8),
+        ]))
+        buckets = check["by_scale_factor"]
+        self.assertEqual(len(buckets), 2)
+        anomalous = [
+            bucket for bucket in buckets.values() if bucket["scnb"] == 1.0e10
+        ]
+        self.assertEqual(len(anomalous), 1)
+        self.assertFalse(anomalous[0]["computes_one_four"])
+        self.assertEqual(anomalous[0]["dihedrals"], 1)
+
+    def test_the_offending_count_is_a_full_count(self):
+        check = export.dihedral_one_four_check(DihedralParmStub([
+            DihedralStub(1.0, 1.0, first=index * 4) for index in range(25)
+        ]))
+        self.assertEqual(
+            check["dihedrals_computing_a_one_four_with_other_factors"], 25
+        )
+        self.assertEqual(check["examples_shown"], 10)
+        self.assertTrue(check["examples_truncated"])
+
+    def test_a_topology_with_no_dihedrals_is_refused(self):
+        # Nothing to attribute the factors to, so the check cannot be made.
+        # Reporting agreement here would be the misleading answer.
+        with self.assertRaises(export.TopologyExportError):
+            export.dihedral_one_four_check(DihedralParmStub([]))
+
+    def test_a_dihedral_with_no_type_is_refused(self):
+        dihedral = DihedralStub(1.2, 2.0)
+        dihedral.type = None
+        with self.assertRaises(export.TopologyExportError):
+            export.dihedral_one_four_check(DihedralParmStub([dihedral]))
+
+
+@unittest.skipUnless(MD_ENVIRONMENT, SKIP_REASON)
+class SinglePointEnergyComparisonTests(unittest.TestCase):
+    """The independent check: the energy the parameters produce."""
+
+    @staticmethod
+    def evaluation(bond=100.0, angle=50.0, torsion=25.0, nonbonded=-1000.0):
+        return {
+            "platform": "Reference",
+            "per_force_kj_per_mol": {
+                "HarmonicBondForce": bond,
+                "HarmonicAngleForce": angle,
+                "PeriodicTorsionForce": torsion,
+                "NonbondedForce": nonbonded,
+            },
+            "total_kj_per_mol": bond + angle + torsion + nonbonded,
+        }
+
+    def test_identical_energies_agree(self):
+        comparison = export.compare_single_point_energies(
+            self.evaluation(), self.evaluation()
+        )
+        self.assertTrue(comparison["agree"])
+        self.assertEqual(comparison["disagreeing_terms"], [])
+
+    def test_a_difference_within_the_relative_tolerance_agrees(self):
+        comparison = export.compare_single_point_energies(
+            self.evaluation(nonbonded=-1000.0),
+            self.evaluation(nonbonded=-1000.0000001),
+        )
+        self.assertTrue(comparison["agree"])
+
+    def test_a_nonbonded_difference_fails_and_names_the_term(self):
+        # The term a wrongly converted Lennard-Jones radius would show up in.
+        comparison = export.compare_single_point_energies(
+            self.evaluation(nonbonded=-1000.0),
+            self.evaluation(nonbonded=-1002.0),
+        )
+        self.assertFalse(comparison["agree"])
+        self.assertEqual(comparison["disagreeing_terms"], ["NonbondedForce"])
+        self.assertAlmostEqual(
+            comparison["per_force"]["NonbondedForce"][
+                "difference_kj_per_mol"
+            ],
+            2.0,
+        )
+
+    def test_a_bonded_difference_fails(self):
+        # What the omission of a constrained hydrogen's bond term would show.
+        comparison = export.compare_single_point_energies(
+            self.evaluation(bond=100.0), self.evaluation(bond=140.0)
+        )
+        self.assertFalse(comparison["agree"])
+        self.assertEqual(
+            comparison["disagreeing_terms"], ["HarmonicBondForce"]
+        )
+
+    def test_a_term_present_on_one_side_only_fails(self):
+        reference = self.evaluation()
+        candidate = self.evaluation()
+        del candidate["per_force_kj_per_mol"]["PeriodicTorsionForce"]
+        comparison = export.compare_single_point_energies(
+            reference, candidate
+        )
+        self.assertFalse(comparison["agree"])
+        self.assertIn("PeriodicTorsionForce", comparison["disagreeing_terms"])
+
+    def test_a_term_near_zero_is_held_to_the_absolute_floor(self):
+        # A relative test alone would fail any term whose energy is near zero.
+        comparison = export.compare_single_point_energies(
+            self.evaluation(torsion=0.0), self.evaluation(torsion=1.0e-9)
+        )
+        self.assertTrue(comparison["agree"])
+        comparison = export.compare_single_point_energies(
+            self.evaluation(torsion=0.0), self.evaluation(torsion=0.5)
+        )
+        self.assertFalse(comparison["agree"])
+
+    def test_the_tolerances_are_on_the_record(self):
+        comparison = export.compare_single_point_energies(
+            self.evaluation(), self.evaluation()
+        )
+        self.assertEqual(
+            comparison["tolerances"]["relative"],
+            export.ENERGY_RELATIVE_TOLERANCE,
+        )
+        self.assertIn("says nothing about binding", comparison["note"])
