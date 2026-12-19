@@ -175,6 +175,21 @@ def load_trajectory(
         raise MmgbsaBenchmarkError(f"No trajectory at {trajectory}.")
     header = mmgbsa_cost.dcd_frame_count(trajectory)
 
+    # The timed blocks ran under NPT, so the barostat changed the box volume
+    # and no single box describes the whole trajectory. Imaging must therefore
+    # use each frame's own box, which a DCD carries only when CHARMM control
+    # word 10 is set. Without it cpptraj would image every frame against the
+    # topology's single starting box, which is wrong for all but the frame it
+    # came from -- and imaging silently against a wrong box is exactly the
+    # failure that leaves a peptide in a neighbouring periodic image.
+    if not header["has_per_frame_unit_cell"]:
+        raise MmgbsaBenchmarkError(
+            f"{trajectory} carries no per-frame periodic box (CHARMM control "
+            "word 10 is clear), but it was run under NPT, where the box "
+            "changes. Imaging it against the topology's single box would be "
+            "wrong for all but one frame."
+        )
+
     expected_frames = result.get("trajectory", {}).get("frames_expected")
     frames_agree = expected_frames == header["frames"]
     return {
@@ -339,6 +354,21 @@ def process_trajectory(
             "autoimage, anchored on the receptor with the peptide held to it",
             "strip of explicit water and counter-ions",
         ],
+        "periodic_box": {
+            "per_frame_unit_cell_in_input": trajectory["header"][
+                "has_per_frame_unit_cell"
+            ],
+            "imaging_box_source": (
+                "each frame's own periodic box, as carried by the DCD. The "
+                "trajectory was run under NPT, so the box changes from frame "
+                "to frame and the topology's single box describes only the "
+                "frame it came from."
+            ),
+            "topology_box_role": (
+                "the starting box recorded in complex_solvated.prmtop, used "
+                "by cpptraj only where a frame supplies none"
+            ),
+        },
         "elapsed_seconds": elapsed,
         "input_frames": trajectory["header"]["frames"],
         "input_atoms": trajectory["header"]["atoms"],

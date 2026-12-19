@@ -64,6 +64,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import platform as platform_module
 import sys
 import time
@@ -610,10 +611,144 @@ def scale_factor_check(parm: AmberParm) -> Dict[str, object]:
     }
 
 
+def _vectors_nanometres(vectors) -> List[List[float]]:
+    """Turn OpenMM periodic box vectors into plain nanometre floats.
+
+    Both shapes OpenMM uses are accepted. `Topology.getPeriodicBoxVectors`
+    returns one `Quantity` holding three vectors, while
+    `System.getDefaultPeriodicBoxVectors` returns a list of three `Quantity`
+    objects, one per vector. Handling both here is what lets the two records be
+    compared in the same representation rather than one of them being read with
+    the wrong assumption about its container.
+    """
+    try:
+        rows = vectors.value_in_unit(unit.nanometer)
+    except AttributeError:
+        rows = [vector.value_in_unit(unit.nanometer) for vector in vectors]
+    converted = [[float(component) for component in row] for row in rows]
+    if len(converted) != 3:
+        raise TopologyExportError(
+            f"Expected three periodic box vectors, got {len(converted)}."
+        )
+    return converted
+
+
+def _six_to_vectors_nanometres(six: Sequence[float]) -> List[List[float]]:
+    """Turn ParmEd's six box parameters back into three nanometre vectors.
+
+    Used only to read back what was assigned, so that the check is made in the
+    same representation the sources were compared in. Lengths come back along
+    the diagonal and the angles are carried as the off-diagonal directions; for
+    the orthogonal box this system has, that is exact.
+    """
+    a, b, c = (float(value) / 10.0 for value in six[:3])
+    alpha, beta, gamma = (math.radians(float(value)) for value in six[3:6])
+    # Standard crystallographic construction, which reduces to a diagonal
+    # matrix when every angle is a right angle.
+    v1 = [a, 0.0, 0.0]
+    v2 = [b * math.cos(gamma), b * math.sin(gamma), 0.0]
+    cx = c * math.cos(beta)
+    cy = c * (math.cos(alpha) - math.cos(beta) * math.cos(gamma)) / math.sin(
+        gamma
+    )
+    cz_squared = c * c - cx * cx - cy * cy
+    v3 = [cx, cy, math.sqrt(cz_squared) if cz_squared > 0 else 0.0]
+    return [v1, v2, v3]
+
+
+def periodic_box_record(
+    solvated_pdb_topology: app.Topology,
+    benchmark_system: openmm.System,
+    export_system: openmm.System,
+) -> Dict[str, object]:
+    """Read the periodic box from three records of it and require agreement.
+
+    The box is carried by the solvated PDB's `CRYST1` record, by the serialised
+    benchmark `System`, and by the system re-derived here. All three are read
+    and compared, because a box is the one quantity in this export that cannot
+    be checked against the atoms: a wrong box produces no mismatch anywhere
+    else, and cpptraj would image the trajectory against it without complaint.
+
+    The benchmark system is taken as authoritative. It carries the box at full
+    double precision, it is the box the simulation actually started from, and
+    its file's digest was verified against the preparation manifest. The PDB's
+    box is the same box rounded to three decimals by the format, so it is
+    required to agree only within that rounding.
+
+    This box is a *starting* box. The timed blocks ran under NPT, so the
+    barostat changed the volume, and the per-frame boxes in the trajectory are
+    what imaging must actually use; see `mmgbsa_cost.dcd_frame_count`, which
+    verifies the trajectory carries them.
+    """
+    sources: Dict[str, object] = {}
+    raw = {
+        "solvated_pdb_topology": solvated_pdb_topology.getPeriodicBoxVectors(),
+        "benchmark_system_xml": (
+            benchmark_system.getDefaultPeriodicBoxVectors()
+        ),
+        "re_derived_export_system": (
+            export_system.getDefaultPeriodicBoxVectors()
+        ),
+    }
+    missing = [name for name, vectors in raw.items() if not vectors]
+    if missing:
+        raise TopologyExportError(
+            f"No periodic box in: {', '.join(sorted(missing))}. The solvated "
+            "system must carry a box; cpptraj needs one to image the "
+            "trajectory, and without it the peptide could be left in a "
+            "neighbouring periodic image of the receptor."
+        )
+    for name, vectors in raw.items():
+        sources[name] = mmgbsa_cost.box_lengths_and_angles(
+            _vectors_nanometres(vectors)
+        )
+
+    authoritative_name = "benchmark_system_xml"
+    authoritative = sources[authoritative_name]
+    comparisons = {
+        name: mmgbsa_cost.boxes_agree(authoritative, box)
+        for name, box in sources.items()
+        if name != authoritative_name
+    }
+    disagreeing = [
+        name for name, result in comparisons.items() if not result["agree"]
+    ]
+    if disagreeing:
+        raise TopologyExportError(
+            "The periodic box does not agree between the records of this "
+            f"system: {', '.join(sorted(disagreeing))} differ from "
+            f"{authoritative_name}. Details: "
+            f"{ {name: comparisons[name] for name in disagreeing} }. The box "
+            "cannot be chosen between them here; resolve which record "
+            "describes the prepared system."
+        )
+    return {
+        "sources": sources,
+        "authoritative_source": authoritative_name,
+        "authoritative": authoritative,
+        "comparisons": comparisons,
+        "authority_note": (
+            "The serialised benchmark system is authoritative: it carries the "
+            "box at full double precision, it is the box the simulation "
+            "started from, and its digest was verified against the "
+            "preparation manifest. The PDB's CRYST1 box is the same box "
+            "rounded to three decimals and is required to agree only within "
+            "that rounding."
+        ),
+        "npt_note": (
+            "A starting box. The timed blocks ran under NPT, so the barostat "
+            "changed the volume and no single box describes the whole "
+            "trajectory. Imaging uses the per-frame boxes the trajectory "
+            "carries; this one is what the topology records."
+        ),
+    }
+
+
 def write_parm(
     structure: parmed.Structure,
     path: Path,
     radius_set: str,
+    expected_box: Optional[Dict[str, object]] = None,
 ) -> Dict[str, object]:
     """Write one prmtop with explicit GB radii and record what was written.
 
@@ -641,6 +776,52 @@ def write_parm(
             f"{path.name} carries a non-positive Born radius; the GB "
             "calculation would be undefined."
         )
+
+    # The box is checked on the file as written and reloaded, not on the
+    # structure in memory. Whether a box survives AmberParm.from_structure, the
+    # prmtop writer's IFBOX flag and the reader is the question, and only a
+    # round trip answers it.
+    reloaded_box = (
+        None if reloaded.box is None
+        else [float(value) for value in reloaded.box]
+    )
+    box_check: Dict[str, object] = {
+        "expected_periodic": expected_box is not None,
+        "reloaded_box": reloaded_box,
+    }
+    if expected_box is None:
+        if reloaded_box is not None:
+            raise TopologyExportError(
+                f"{path.name} was written with a periodic box "
+                f"({reloaded_box}) but must have none. MMPBSA.py refuses a "
+                "periodic prmtop for a Generalised Born calculation, and GB "
+                "is a continuum model with no box."
+            )
+        box_check["agree"] = True
+        box_check["note"] = "non-periodic, as a GB topology must be"
+    else:
+        if reloaded_box is None:
+            raise TopologyExportError(
+                f"{path.name} was written without a periodic box. cpptraj "
+                "needs the box to image the trajectory, and without it the "
+                "peptide could be left in a neighbouring periodic image of "
+                "the receptor."
+            )
+        written_box = mmgbsa_cost.box_lengths_and_angles(
+            _six_to_vectors_nanometres(reloaded_box)
+        )
+        agreement = mmgbsa_cost.boxes_agree(expected_box, written_box)
+        if not agreement["agree"]:
+            raise TopologyExportError(
+                f"{path.name} records a periodic box that is not the verified "
+                f"box of this system: {agreement}."
+            )
+        box_check["agree"] = True
+        box_check["round_trip"] = agreement
+        box_check["note"] = (
+            "periodic, and the box survived the write and reload unchanged"
+        )
+
     return {
         "path": str(path),
         "sha256": md_complex_checks.file_sha256(path),
@@ -650,6 +831,7 @@ def write_parm(
         "minimum_radius_angstrom": min(radii),
         "maximum_radius_angstrom": max(radii),
         "scale_factors": scale_factor_check(reloaded),
+        "periodic_box": box_check,
     }
 
 
@@ -783,17 +965,60 @@ def export(args: argparse.Namespace) -> Dict[str, object]:
             f"{solute_correspondence['first_mismatches']}"
         )
 
+    # ---- the periodic box, read from three records and required to agree ----
+    # The box is established here, from the inputs, before any conversion. It
+    # is not taken from whatever ParmEd infers: ParmEd did not carry a box
+    # through `load_topology` for this system at all, and a box recovered after
+    # the fact could not be checked against anything.
+    box_record = periodic_box_record(
+        solvated_pdb_topology=solvated_topology,
+        benchmark_system=benchmark_system,
+        export_system=solvated_system,
+    )
+    authoritative_box = box_record["authoritative"]
+
     # ---- ParmEd conversion ---------------------------------------------------
     conversion_started = time.perf_counter()
     solvated_structure = parmed.openmm.load_topology(
         solvated_topology, system=solvated_system, xyz=solvated_pdb.positions
     )
+    # Set explicitly, and then read back. `load_topology` returned a structure
+    # with `box` as None even though all three records above carry a valid box,
+    # so the box is assigned from the verified value rather than relied upon to
+    # survive the conversion. See `periodic_box_record`.
+    box_before_assignment = (
+        None if solvated_structure.box is None
+        else [float(value) for value in solvated_structure.box]
+    )
+    solvated_structure.box = list(authoritative_box["six"])
     if solvated_structure.box is None:
         raise TopologyExportError(
-            "The solvated structure carries no periodic box. cpptraj needs the "
-            "box to image the trajectory, and without it the peptide could be "
-            "left in a neighbouring periodic image of the receptor."
+            "The solvated structure still carries no periodic box after the "
+            "box was assigned explicitly. cpptraj needs the box to image the "
+            "trajectory, and without it the peptide could be left in a "
+            "neighbouring periodic image of the receptor."
         )
+    assigned_box = mmgbsa_cost.box_lengths_and_angles(
+        _six_to_vectors_nanometres(solvated_structure.box)
+    )
+    assignment_check = mmgbsa_cost.boxes_agree(authoritative_box, assigned_box)
+    if not assignment_check["agree"]:
+        raise TopologyExportError(
+            "The box read back from the solvated structure is not the box that "
+            f"was assigned to it: {assignment_check}."
+        )
+    box_record["assignment"] = {
+        "box_from_load_topology": box_before_assignment,
+        "assigned_six": list(solvated_structure.box),
+        "read_back_agrees": assignment_check,
+        "why": (
+            "parmed.openmm.load_topology returned no box for this system, so "
+            "the verified box is assigned explicitly and read back. The "
+            "assignment is in Angstroms and degrees, which is what "
+            "Structure.box carries; the sources are in nanometres."
+        ),
+    }
+
     dry_structure = parmed.openmm.load_topology(
         dry_topology, system=dry_system, xyz=dry_pdb.positions
     )
@@ -849,7 +1074,7 @@ def export(args: argparse.Namespace) -> Dict[str, object]:
     written = {
         "complex_solvated": write_parm(
             solvated_structure, out_dir / "complex_solvated.prmtop",
-            args.radius_set,
+            args.radius_set, expected_box=authoritative_box,
         ),
         "complex_dry": write_parm(
             dry_structure, out_dir / "complex_dry.prmtop", args.radius_set
@@ -1091,6 +1316,7 @@ def export(args: argparse.Namespace) -> Dict[str, object]:
             "solute_correspondence": solute_correspondence,
             "bonds_crossing_the_boundary": len(crossing),
             "periodic_box_dropped_from_dry_topologies": dropped_boxes,
+            "periodic_box": box_record,
             "periodic_box_note": (
                 "The dry topologies are written without a periodic box. "
                 "MMPBSA.py refuses a periodic prmtop for a Generalised Born "

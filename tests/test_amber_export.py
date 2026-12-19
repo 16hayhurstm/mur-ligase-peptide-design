@@ -36,6 +36,7 @@ try:
     from openmm import app
 
     import export_amber_topologies as export
+    import mmgbsa_cost
 
     MD_ENVIRONMENT = True
 except ImportError:  # pragma: no cover - exercised wherever OpenMM is absent
@@ -75,6 +76,11 @@ def two_chain_topology(peptide_first: bool = False) -> "app.Topology":
         add("A", 3)
         add("P", 2)
     return topology
+
+
+def _box_vector(components):
+    """One periodic box vector as OpenMM carries it: a Vec3 with a unit."""
+    return openmm.Vec3(*components) * unit.nanometer
 
 
 def split_chain_topology() -> "app.Topology":
@@ -440,6 +446,193 @@ class ExceptionComparisonTests(unittest.TestCase):
         with self.assertRaises(export.TopologyExportError) as caught:
             export.compare_exceptions(reference, candidate)
         self.assertIn("any nonbonded exception", str(caught.exception))
+
+
+@unittest.skipUnless(MD_ENVIRONMENT, SKIP_REASON)
+class PeriodicBoxRecordTests(unittest.TestCase):
+    """The periodic box, read from three records and required to agree.
+
+    The box is the one quantity in this export that cannot be checked against
+    the atoms: a wrong box produces no mismatch anywhere else, and cpptraj
+    would image the trajectory against it without complaint. So it is read from
+    the solvated PDB's CRYST1 record, the serialised benchmark system and the
+    system re-derived here, and all three must agree.
+
+    The real system's box is 8.675072919400069 nm per axis in the serialised
+    system and 86.751 A in CRYST1 -- the same box at the PDB format's three
+    decimals -- and both appear here.
+    """
+
+    FULL_PRECISION_NM = 8.675072919400069
+    CRYST1_NM = 8.6751
+
+    def vectors(self, edge_nanometres):
+        return [
+            _box_vector([edge_nanometres, 0.0, 0.0]),
+            _box_vector([0.0, edge_nanometres, 0.0]),
+            _box_vector([0.0, 0.0, edge_nanometres]),
+        ]
+
+    def topology_with_box(self, edge_nanometres):
+        topology = two_chain_topology()
+        topology.setPeriodicBoxVectors(self.vectors(edge_nanometres))
+        return topology
+
+    def system_with_box(self, edge_nanometres):
+        system = nonbonded_system([0.1, -0.2, 0.3, 0.1, 0.2])
+        system.setDefaultPeriodicBoxVectors(*self.vectors(edge_nanometres))
+        return system
+
+    def test_three_agreeing_records_give_the_full_precision_box(self):
+        record = export.periodic_box_record(
+            solvated_pdb_topology=self.topology_with_box(self.CRYST1_NM),
+            benchmark_system=self.system_with_box(self.FULL_PRECISION_NM),
+            export_system=self.system_with_box(self.FULL_PRECISION_NM),
+        )
+        self.assertEqual(record["authoritative_source"], "benchmark_system_xml")
+        for length in record["authoritative"]["lengths_angstrom"]:
+            self.assertAlmostEqual(length, 86.75072919400069, places=9)
+        self.assertEqual(len(record["sources"]), 3)
+
+    def test_the_rounded_cryst1_box_is_accepted_as_the_same_box(self):
+        # 86.751 against 86.75072919400069: PDB's three-decimal rounding, not a
+        # different box. Requiring an exact match here would fail every export.
+        record = export.periodic_box_record(
+            solvated_pdb_topology=self.topology_with_box(self.CRYST1_NM),
+            benchmark_system=self.system_with_box(self.FULL_PRECISION_NM),
+            export_system=self.system_with_box(self.FULL_PRECISION_NM),
+        )
+        comparison = record["comparisons"]["solvated_pdb_topology"]
+        self.assertTrue(comparison["agree"])
+        self.assertGreater(comparison["maximum_length_difference_angstrom"], 0)
+        self.assertLess(
+            comparison["maximum_length_difference_angstrom"], 0.001
+        )
+
+    def test_a_missing_box_on_the_topology_is_refused_by_name(self):
+        topology = two_chain_topology()  # no box set
+        with self.assertRaises(export.TopologyExportError) as caught:
+            export.periodic_box_record(
+                solvated_pdb_topology=topology,
+                benchmark_system=self.system_with_box(self.FULL_PRECISION_NM),
+                export_system=self.system_with_box(self.FULL_PRECISION_NM),
+            )
+        message = str(caught.exception)
+        self.assertIn("No periodic box in", message)
+        self.assertIn("solvated_pdb_topology", message)
+
+    def test_a_missing_box_on_the_benchmark_system_is_refused(self):
+        with self.assertRaises(export.TopologyExportError) as caught:
+            export.periodic_box_record(
+                solvated_pdb_topology=self.topology_with_box(self.CRYST1_NM),
+                benchmark_system=nonbonded_system([0.1] * 5),
+                export_system=self.system_with_box(self.FULL_PRECISION_NM),
+            )
+        self.assertIn("benchmark_system_xml", str(caught.exception))
+
+    def test_a_missing_box_on_the_re_derived_system_is_refused(self):
+        # This is the case that actually occurred: the system rebuilt with
+        # nonbondedMethod=NoCutoff carrying no box.
+        with self.assertRaises(export.TopologyExportError) as caught:
+            export.periodic_box_record(
+                solvated_pdb_topology=self.topology_with_box(self.CRYST1_NM),
+                benchmark_system=self.system_with_box(self.FULL_PRECISION_NM),
+                export_system=nonbonded_system([0.1] * 5),
+            )
+        self.assertIn("re_derived_export_system", str(caught.exception))
+
+    def test_an_inconsistent_box_is_refused_rather_than_chosen_between(self):
+        # 0.01 A apart is ten times PDB's resolution: two different boxes, and
+        # nothing here can decide which describes the prepared system.
+        with self.assertRaises(export.TopologyExportError) as caught:
+            export.periodic_box_record(
+                solvated_pdb_topology=self.topology_with_box(8.6761),
+                benchmark_system=self.system_with_box(self.FULL_PRECISION_NM),
+                export_system=self.system_with_box(self.FULL_PRECISION_NM),
+            )
+        message = str(caught.exception)
+        self.assertIn("does not agree", message)
+        self.assertIn("solvated_pdb_topology", message)
+
+    def test_a_box_of_a_different_shape_is_refused(self):
+        import math
+        edge = self.FULL_PRECISION_NM
+        skewed = [
+            _box_vector([edge, 0.0, 0.0]),
+            _box_vector([edge * math.cos(math.radians(70.0)),
+                         edge * math.sin(math.radians(70.0)), 0.0]),
+            _box_vector([0.0, 0.0, edge]),
+        ]
+        topology = two_chain_topology()
+        topology.setPeriodicBoxVectors(skewed)
+        with self.assertRaises(export.TopologyExportError) as caught:
+            export.periodic_box_record(
+                solvated_pdb_topology=topology,
+                benchmark_system=self.system_with_box(edge),
+                export_system=self.system_with_box(edge),
+            )
+        self.assertIn("does not agree", str(caught.exception))
+
+    def test_the_record_says_the_box_is_a_starting_box(self):
+        # The timed blocks ran under NPT, so no single box describes the whole
+        # trajectory; the record must not imply otherwise.
+        record = export.periodic_box_record(
+            solvated_pdb_topology=self.topology_with_box(self.CRYST1_NM),
+            benchmark_system=self.system_with_box(self.FULL_PRECISION_NM),
+            export_system=self.system_with_box(self.FULL_PRECISION_NM),
+        )
+        self.assertIn("NPT", record["npt_note"])
+        self.assertIn("per-frame", record["npt_note"])
+
+
+@unittest.skipUnless(MD_ENVIRONMENT, SKIP_REASON)
+class BoxRepresentationRoundTripTests(unittest.TestCase):
+    """ParmEd's six box parameters back to vectors, for the read-back check."""
+
+    def test_a_cubic_box_round_trips_through_the_six_parameters(self):
+        original = mmgbsa_cost.box_lengths_and_angles([
+            [8.675072919400069, 0.0, 0.0],
+            [0.0, 8.675072919400069, 0.0],
+            [0.0, 0.0, 8.675072919400069],
+        ])
+        recovered = mmgbsa_cost.box_lengths_and_angles(
+            export._six_to_vectors_nanometres(original["six"])
+        )
+        self.assertTrue(mmgbsa_cost.boxes_agree(original, recovered)["agree"])
+        self.assertAlmostEqual(
+            mmgbsa_cost.boxes_agree(original, recovered)[
+                "maximum_length_difference_angstrom"
+            ],
+            0.0, places=9,
+        )
+
+    def test_a_triclinic_box_round_trips_through_the_six_parameters(self):
+        # The conversion must not assume right angles: a box that came back
+        # orthogonal would image a triclinic trajectory wrongly. Starting from
+        # the six parameters is the direct test, since that is the form ParmEd
+        # stores and the form read back from a written prmtop.
+        six = [80.0, 80.0, 80.0, 60.0, 70.0, 80.0]
+        rebuilt = mmgbsa_cost.box_lengths_and_angles(
+            export._six_to_vectors_nanometres(six)
+        )
+        for index, expected in enumerate(six[:3]):
+            self.assertAlmostEqual(
+                rebuilt["lengths_angstrom"][index], expected, places=6
+            )
+        for index, expected in enumerate(six[3:]):
+            self.assertAlmostEqual(
+                rebuilt["angles_degrees"][index], expected, places=6
+            )
+
+    def test_the_round_trip_does_not_quietly_orthogonalise_a_box(self):
+        # A 60-degree box that came back at 90 degrees would still have the
+        # right edge lengths, so only the angles catch it.
+        rebuilt = mmgbsa_cost.box_lengths_and_angles(
+            export._six_to_vectors_nanometres([80.0, 80.0, 80.0, 60.0, 60.0, 60.0])
+        )
+        for angle in rebuilt["angles_degrees"]:
+            self.assertNotAlmostEqual(angle, 90.0, places=3)
+            self.assertAlmostEqual(angle, 60.0, places=6)
 
 
 class ScaleFactorStub:

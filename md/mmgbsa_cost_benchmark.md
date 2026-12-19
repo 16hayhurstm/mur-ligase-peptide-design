@@ -95,13 +95,55 @@ No energy is ever evaluated from `complex_solvated.prmtop`. It exists because
 cpptraj needs a topology to read the trajectory and a periodic box to image
 it.
 
-The three dry topologies are written **without a periodic box**, and any box
-they inherited from the input PDB is recorded in the manifest before being
-removed. `MMPBSA.py` refuses a periodic prmtop for a Generalised Born
-calculation, and rightly: GB is a continuum model with no box, and a box would
-reintroduce the minimum-image convention into a calculation that has no
-cutoff. The solvated topology keeps its box, which is what cpptraj images
-with.
+### The periodic box
+
+The solvated topology must carry a box and the three dry ones must not, and
+neither is left to the converter to decide.
+
+**ParmEd returns no box.** `parmed.openmm.load_topology` produced a structure
+whose `box` was `None`, although the box is present and valid in every input:
+86.751 Å on each axis in the PDB's `CRYST1` record, 8.6751 nm in the OpenMM
+topology read from it, and 8.675072919400069 nm in the serialised benchmark
+system. The export therefore does not rely on the box surviving the
+conversion. It is read from the inputs, validated, and assigned explicitly.
+
+**Three records, required to agree.** The box is the one quantity in this
+export that cannot be checked against the atoms: a wrong box produces no
+mismatch anywhere else, and cpptraj would image the trajectory against it
+without complaint. So it is read from the solvated PDB's `CRYST1` record, from
+the serialised benchmark `System` and from the system re-derived here, and all
+three must agree before anything is written.
+
+The serialised benchmark system is authoritative: it carries the box at full
+double precision, it is the box the simulation started from, and its file's
+digest was verified against the preparation manifest. The PDB's box is the
+same box rounded to three decimals by the format, so the tolerance is 0.002 Å
+— PDB's own resolution and nothing wider. On the real system the two differ by
+0.00027 Å, which is that rounding; a difference ten times larger is a
+different box and is refused rather than chosen between.
+
+**Conversion.** AMBER and ParmEd's `Structure.box` take three edge lengths in
+Angstroms and the three angles between them in degrees, so the six parameters
+are computed from the vectors themselves — `a = |v1|`, `alpha = angle(v2, v3)`
+and so on — by `mmgbsa_cost.box_lengths_and_angles`. No dimension is
+hardcoded and a triclinic or truncated-octahedral box converts correctly; a
+cubic box falls out of the same arithmetic without being a special case. The
+assigned box is then read back off the structure and compared against the
+verified one.
+
+**On the written file.** `write_parm` checks the box after writing *and
+reloading* each prmtop, because whether a box survives
+`AmberParm.from_structure`, the writer's `IFBOX` flag and the reader is
+precisely the question, and only a round trip answers it. The solvated prmtop
+must come back periodic with the verified box; each dry prmtop must come back
+with no box at all. `MMPBSA.py` refuses a periodic prmtop for a Generalised
+Born calculation, and rightly: GB is a continuum model with no box, and a box
+would reintroduce the minimum-image convention into a calculation that has no
+cutoff.
+
+**The box in the prmtop is a starting box.** The timed blocks ran under NPT, so
+the barostat changed the volume and no single box describes the whole
+trajectory; see the imaging section below.
 
 ### Generalised Born model
 
@@ -138,7 +180,12 @@ memory:
   HID from a HIE whose residues are both named HIS, so comparing names is the
   protonation check.
 - **Per-atom charge and Lennard-Jones parameters.** Atom by atom, to 1×10⁻⁵ e,
-  not in total: two compensating errors sum to zero.
+  not in total: two compensating errors sum to zero. A subset is compared at
+  its offset in the complex, and that index range is validated before anything
+  is read — an offset running past the end of the reference is refused by name,
+  rather than surfacing as OpenMM's own out-of-range assertion from inside the
+  comparison loop. An empty force is refused outright: a comparison of nothing
+  against nothing would report agreement.
 - **1–4 interactions.** The unresolved question the project record flagged.
   Each prmtop is reloaded, turned **back** into an OpenMM system with
   `createSystem`, and its nonbonded exceptions compared pair by pair against
@@ -192,6 +239,7 @@ cpptraj, in this order, which matters:
 
     parm complex_solvated.prmtop
     trajin timed_blocks.dcd
+    box
     autoimage anchor :1-463 fixed :464-471
     strip :WAT,HOH,NA,Na+,CL,Cl-
     trajout complex_dry_imaged.dcd dcd
@@ -204,6 +252,18 @@ be computed on a separated pair and would report a near-zero interaction
 without failing anywhere. `autoimage` anchored on the receptor, with the
 peptide held fixed to it, reassembles the complex around the receptor.
 Stripping comes second because imaging needs the box the solvent defines.
+
+**Imaging uses each frame's own box, not the topology's.** The timed blocks ran
+under NPT, so the barostat changed the volume and the box differs from frame to
+frame; the topology's single starting box describes only the frame it came
+from. A DCD carries a per-frame unit cell when CHARMM control word 10 is set,
+which is what OpenMM's `DCDReporter` writes for a periodic system, and
+`mmgbsa_cost.dcd_frame_count` reads that flag straight from the header. **A
+trajectory without it is refused before any imaging happens**, because
+`autoimage` would not fail — it would quietly image every frame against the one
+box it was given, which is the failure that leaves a peptide in a neighbouring
+periodic image. `box` is printed into the cpptraj log so the box actually used
+is on the record rather than assumed.
 
 The masks are generated from the exported topology itself, not from the
 preparation stage's zero-based atom partition, so the one-based conversion is
@@ -308,9 +368,9 @@ the result files.
 
 ## Testing
 
-Run on the Mac, with Gemmi and NumPy and no MD environment — **72 tests**:
+Run on the Mac, with Gemmi and NumPy and no MD environment — **91 tests**:
 
-- `tests/test_mmgbsa_cost.py` (55): the masks and their one-based refusals;
+- `tests/test_mmgbsa_cost.py` (72): the masks and their one-based refusals;
   frame selection, including that the realised count equals the request across
   every combination of up to 40 frames, the refusal to reuse a frame, and the
   nesting of the 5- and 20-snapshot sets; the GB model's refusal of mismatched
@@ -322,25 +382,64 @@ Run on the Mac, with Gemmi and NumPy and no MD environment — **72 tests**:
   frame counting; and the cost model against values worked out by hand and
   stated in each test — 5 snapshots in 100 s and 20 in 280 s giving 12 s per
   snapshot and 40 s of overhead, with the naive 20 s and 14 s quotients
-  reported beside them.
-- `tests/test_mmgbsa_benchmark_inputs.py` (17): the guards that decide whether
+  reported beside them; the periodic box arithmetic, including the real
+  system's cubic box at both precisions, nanometre-to-Angstrom conversion, a
+  triclinic box's actual angles, the `acos` domain clamp, and the refusal of a
+  degenerate, nonfinite or wrong-shaped box; box agreement, including that the
+  `CRYST1` rounding is accepted and a difference ten times larger is not; and
+  the DCD per-frame unit-cell flag.
+- `tests/test_mmgbsa_benchmark_inputs.py` (19): the guards that decide whether
   a timing run may start — refusal of topologies that failed validation, of a
   prmtop replaced after export, of a missing reference PDB, of a trajectory
-  that is not the recorded one, and of an existing output directory, plus the
-  serial-thread environment and the CPU allocation record.
+  that is not the recorded one, of a trajectory carrying no per-frame periodic
+  box, and of an existing output directory, plus the serial-thread environment
+  and the CPU allocation record.
 
-Requires the Epicac `murc-md` environment and skips without it — **30 tests**:
+Requires the Epicac `murc-md` environment and skips without it — **49 tests**:
 
 - `tests/test_amber_export.py`: chain contiguity; the constrained-hydrogen
   counts on hand-built systems, including that a constrained system carries
   zero bonded terms for its X-H bonds; per-atom parameter comparison,
-  including compensating charge errors that a total would miss; the 1–4
-  exception comparison, including a changed scale factor, a missing pair and
-  unordered pair matching; the scale-factor check, including that a single
-  wrong entry among many is caught and that AMBER's zero entries are not;
-  signature comparison, including a HID/HIE tautomer difference; the digest
-  binding to the prepared system; the overwrite refusals; and the tleap
-  proposal's contents. **These have not been executed anywhere yet.**
+  including compensating charge errors that a total would miss; the index
+  bounds, including a subset running past the end of the reference, a negative
+  offset, the largest offset that still fits, and an empty force; the force
+  ownership guard; the 1–4 exception comparison, including a changed scale
+  factor, a missing pair, unordered pair matching and two empty exception
+  lists; the scale-factor check, including that a single wrong entry among
+  many is caught and that AMBER's zero entries are not; signature comparison,
+  including a HID/HIE tautomer difference; the digest binding to the prepared
+  system; the overwrite refusals; the tleap proposal's contents; the periodic
+  box record, including three agreeing sources, the `CRYST1` rounding, a
+  missing box on each of the three sources in turn, an inconsistent box and a
+  box of the wrong shape; and the six-parameter round trip, including that a
+  triclinic box is not quietly orthogonalised.
+
+### Force ownership: a constraint on anything added to this suite
+
+`System.addForce` transfers ownership of the force to the C++ `System`, which
+deletes it in its destructor. **A force taken out of a `System` is only valid
+while that `System` is alive.** Reading a force whose system has been
+garbage-collected does not raise: it returns whatever now occupies the memory,
+which in practice is often the next force allocated — so two deliberately
+different forces can read as identical, and a negative control then passes by
+agreeing with itself.
+
+This is not hypothetical. The first Epicac execution of this suite, under
+Python 3.11, OpenMM 8.6.1 and ParmEd 4.3.1, reported 26 passed, 3 failed and
+1 error, all four traced to fixtures that extracted a force from a `System`
+returned into a temporary. The three failures were negative controls reporting
+agreement; the error was an out-of-range assertion inside
+`NonbondedForce.cpp`, raised because the freed reference force had been
+reoccupied by a smaller one. Four of the 26 *passes* were also vacuous, for
+the same reason: they assert agreement, and a force reoccupied by its own
+counterpart agrees.
+
+Two things follow, and both are now in place. Fixtures use `nonbonded_pair`,
+which returns the system and its force together so the caller holds both. And
+`nonbonded_force` checks the force's particle count against its system's: a
+complete system has one nonbonded particle per system particle, so a
+disagreement means the force does not describe that system, which is what a
+freed force looks like.
 
 Nothing in either suite runs cpptraj, `MMPBSA.py`, a simulation or a real
 parameterisation. Exporting the real topologies and timing the real runs are

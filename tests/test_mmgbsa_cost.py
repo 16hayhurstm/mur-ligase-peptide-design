@@ -31,14 +31,21 @@ def write_dcd_header(
     save_interval: int = 5000,
     titles: int = 2,
     byte_order: str = "<",
+    unit_cell: bool = True,
 ) -> Path:
     """Write a DCD file's three header records, with no coordinate frames.
 
     `dcd_frame_count` reads only the header, so a file with no coordinates is
     enough to test it, and building one by hand is how the expected frame and
     atom counts are known independently of any trajectory writer.
+
+    `unit_cell` sets CHARMM control word 10, which marks a trajectory whose
+    frames each carry their own periodic box. It defaults to True because that
+    is what OpenMM's DCDReporter writes for a periodic system, and an NPT
+    trajectory without it could not be imaged correctly.
     """
     control = [frames, first_step, save_interval] + [0] * 17
+    control[10] = 1 if unit_cell else 0
     payload = b"CORD" + struct.pack(byte_order + "20i", *control)
     assert len(payload) == 84
     title_block = struct.pack(byte_order + "i", titles) + b" " * (80 * titles)
@@ -291,6 +298,43 @@ class DcdHeaderTests(unittest.TestCase):
         self.assertEqual(header["frames"], 20)
         self.assertEqual(header["atoms"], 7102)
 
+    def test_a_per_frame_unit_cell_is_reported_when_the_flag_is_set(self):
+        # CHARMM control word 10. An NPT trajectory must carry it: the barostat
+        # changed the box, so one box for the whole trajectory is wrong for all
+        # but the frame it came from.
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_dcd_header(
+                Path(directory) / "npt.dcd", frames=20, atoms=61593,
+                unit_cell=True,
+            )
+            header = mmgbsa_cost.dcd_frame_count(path)
+        self.assertTrue(header["has_per_frame_unit_cell"])
+
+    def test_a_missing_per_frame_unit_cell_is_reported_as_absent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_dcd_header(
+                Path(directory) / "nobox.dcd", frames=20, atoms=61593,
+                unit_cell=False,
+            )
+            header = mmgbsa_cost.dcd_frame_count(path)
+        self.assertFalse(header["has_per_frame_unit_cell"])
+
+    def test_the_unit_cell_flag_does_not_disturb_the_other_counts(self):
+        # Control word 10 sits past the three words the counts come from, so
+        # reading twenty words rather than nine must not shift them.
+        with tempfile.TemporaryDirectory() as directory:
+            with_cell = mmgbsa_cost.dcd_frame_count(write_dcd_header(
+                Path(directory) / "a.dcd", frames=20, atoms=7102,
+                unit_cell=True,
+            ))
+            without = mmgbsa_cost.dcd_frame_count(write_dcd_header(
+                Path(directory) / "b.dcd", frames=20, atoms=7102,
+                unit_cell=False,
+            ))
+        self.assertEqual(with_cell["frames"], without["frames"])
+        self.assertEqual(with_cell["atoms"], without["atoms"])
+        self.assertEqual(with_cell["atoms"], 7102)
+
     def test_a_file_that_is_not_a_dcd_is_refused(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "not.dcd"
@@ -310,6 +354,165 @@ class DcdHeaderTests(unittest.TestCase):
             )
             with self.assertRaises(mmgbsa_cost.MmgbsaCostError):
                 mmgbsa_cost.dcd_frame_count(path)
+
+
+class PeriodicBoxTests(unittest.TestCase):
+    """Converting OpenMM box vectors to AMBER's six box parameters.
+
+    The real prepared system's box is cubic, 8.675072919400069 nm along each
+    axis in the serialised system and 86.751 A in the PDB's CRYST1 record,
+    which is the same box rounded to the format's three decimals. Both appear
+    below, because the tolerance has to admit that rounding and nothing wider.
+    """
+
+    CUBIC_NANOMETRES = [
+        [8.675072919400069, 0.0, 0.0],
+        [0.0, 8.675072919400069, 0.0],
+        [0.0, 0.0, 8.675072919400069],
+    ]
+    CRYST1_NANOMETRES = [
+        [8.6751, 0.0, 0.0],
+        [0.0, 8.6751, 0.0],
+        [0.0, 0.0, 8.6751],
+    ]
+
+    def test_a_cubic_box_converts_to_equal_edges_and_right_angles(self):
+        box = mmgbsa_cost.box_lengths_and_angles(self.CUBIC_NANOMETRES)
+        for length in box["lengths_angstrom"]:
+            self.assertAlmostEqual(length, 86.75072919400069, places=9)
+        for angle in box["angles_degrees"]:
+            self.assertAlmostEqual(angle, 90.0, places=10)
+
+    def test_the_six_parameters_are_lengths_then_angles(self):
+        # ParmEd's Structure.box takes exactly this order.
+        box = mmgbsa_cost.box_lengths_and_angles(self.CRYST1_NANOMETRES)
+        self.assertEqual(len(box["six"]), 6)
+        self.assertEqual(box["six"][:3], box["lengths_angstrom"])
+        self.assertEqual(box["six"][3:], box["angles_degrees"])
+        self.assertAlmostEqual(box["six"][0], 86.751, places=9)
+
+    def test_nanometres_become_angstroms(self):
+        # The sources are in nanometres and Structure.box is in Angstroms;
+        # getting that factor wrong would be a box ten times too small.
+        box = mmgbsa_cost.box_lengths_and_angles(
+            [[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 3.0]]
+        )
+        self.assertEqual(
+            [round(value, 9) for value in box["lengths_angstrom"]],
+            [10.0, 20.0, 30.0],
+        )
+
+    def test_a_triclinic_box_gives_its_actual_angles(self):
+        # A rhombic dodecahedron: the second vector at 60 degrees to the first
+        # in the xy plane. gamma is the angle between vectors 1 and 2, so it
+        # is 60; the third vector is along z, so alpha and beta stay at 90.
+        import math
+        box = mmgbsa_cost.box_lengths_and_angles([
+            [1.0, 0.0, 0.0],
+            [math.cos(math.radians(60.0)), math.sin(math.radians(60.0)), 0.0],
+            [0.0, 0.0, 1.0],
+        ])
+        alpha, beta, gamma = box["angles_degrees"]
+        self.assertAlmostEqual(alpha, 90.0, places=9)
+        self.assertAlmostEqual(beta, 90.0, places=9)
+        self.assertAlmostEqual(gamma, 60.0, places=9)
+
+    def test_an_orthogonal_box_does_not_raise_on_the_acos_domain(self):
+        # Two orthogonal unit vectors can give a dot product that rounds just
+        # outside [-1, 1]; the cosine is clamped so that is not a domain error.
+        for scale in (1.0, 1e3, 1e-3):
+            box = mmgbsa_cost.box_lengths_and_angles(
+                [[scale, 0.0, 0.0], [0.0, scale, 0.0], [0.0, 0.0, scale]]
+            )
+            for angle in box["angles_degrees"]:
+                self.assertAlmostEqual(angle, 90.0, places=8)
+
+    def test_the_volume_is_the_determinant(self):
+        box = mmgbsa_cost.box_lengths_and_angles(
+            [[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 3.0]]
+        )
+        # 10 x 20 x 30 A.
+        self.assertAlmostEqual(box["volume_cubic_angstroms"], 6000.0, places=6)
+
+    def test_a_box_with_the_wrong_number_of_vectors_is_refused(self):
+        with self.assertRaises(mmgbsa_cost.MmgbsaCostError):
+            mmgbsa_cost.box_lengths_and_angles([[1.0, 0.0, 0.0]])
+
+    def test_a_vector_with_the_wrong_number_of_components_is_refused(self):
+        with self.assertRaises(mmgbsa_cost.MmgbsaCostError):
+            mmgbsa_cost.box_lengths_and_angles(
+                [[1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+            )
+
+    def test_a_degenerate_box_is_refused(self):
+        # A zero-length edge is not a small box; no periodic image could be
+        # built from it, and the angle calculation would divide by zero.
+        with self.assertRaises(mmgbsa_cost.MmgbsaCostError) as caught:
+            mmgbsa_cost.box_lengths_and_angles(
+                [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+            )
+        self.assertIn("degenerate", str(caught.exception))
+
+    def test_a_nonfinite_box_is_refused(self):
+        with self.assertRaises(mmgbsa_cost.MmgbsaCostError):
+            mmgbsa_cost.box_lengths_and_angles(
+                [[float("nan"), 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+            )
+
+
+class BoxAgreementTests(unittest.TestCase):
+    """Comparing two records of the same box."""
+
+    def box(self, edge_nanometres):
+        return mmgbsa_cost.box_lengths_and_angles([
+            [edge_nanometres, 0.0, 0.0],
+            [0.0, edge_nanometres, 0.0],
+            [0.0, 0.0, edge_nanometres],
+        ])
+
+    def test_a_cryst1_box_agrees_with_the_full_precision_box(self):
+        # 86.751 A against 86.75072919400069 A: a difference of 0.00027 A,
+        # which is PDB's three-decimal rounding and not a different box.
+        agreement = mmgbsa_cost.boxes_agree(
+            self.box(8.675072919400069), self.box(8.6751)
+        )
+        self.assertTrue(agreement["agree"])
+        self.assertLess(
+            agreement["maximum_length_difference_angstrom"], 0.001
+        )
+
+    def test_a_box_differing_by_more_than_the_rounding_is_caught(self):
+        # 0.01 A is ten times PDB's resolution: a different box, not a
+        # rounding of the same one.
+        agreement = mmgbsa_cost.boxes_agree(
+            self.box(8.6751), self.box(8.6761)
+        )
+        self.assertFalse(agreement["agree"])
+        self.assertAlmostEqual(
+            agreement["maximum_length_difference_angstrom"], 0.01, places=6
+        )
+
+    def test_a_box_of_the_wrong_shape_is_caught_on_its_angles(self):
+        import math
+        skewed = mmgbsa_cost.box_lengths_and_angles([
+            [8.6751, 0.0, 0.0],
+            [8.6751 * math.cos(math.radians(70.0)),
+             8.6751 * math.sin(math.radians(70.0)), 0.0],
+            [0.0, 0.0, 8.6751],
+        ])
+        agreement = mmgbsa_cost.boxes_agree(self.box(8.6751), skewed)
+        self.assertFalse(agreement["agree"])
+        self.assertAlmostEqual(
+            agreement["maximum_angle_difference_degrees"], 20.0, places=6
+        )
+
+    def test_the_same_box_agrees_with_itself_exactly(self):
+        agreement = mmgbsa_cost.boxes_agree(
+            self.box(8.6751), self.box(8.6751)
+        )
+        self.assertTrue(agreement["agree"])
+        self.assertEqual(agreement["maximum_length_difference_angstrom"], 0.0)
+        self.assertEqual(agreement["maximum_angle_difference_degrees"], 0.0)
 
 
 class AtomCorrespondenceTests(unittest.TestCase):

@@ -85,13 +85,20 @@ def write_topology_dir(
 
 
 def write_throughput_dir(
-    directory: Path, frames: int = 20, frames_expected: int = 20
+    directory: Path, frames: int = 20, frames_expected: int = 20,
+    unit_cell: bool = True,
 ) -> Path:
-    """Write a throughput directory holding a DCD header and a result record."""
+    """Write a throughput directory holding a DCD header and a result record.
+
+    `unit_cell` defaults to True, matching what OpenMM's DCDReporter writes for
+    a periodic system: each frame carries its own box, which an NPT trajectory
+    must have for imaging to be correct.
+    """
     throughput_dir = directory / "throughput"
     throughput_dir.mkdir()
     write_dcd_header(
-        throughput_dir / "timed_blocks.dcd", frames=frames, atoms=61593
+        throughput_dir / "timed_blocks.dcd", frames=frames, atoms=61593,
+        unit_cell=unit_cell,
     )
     (throughput_dir / "throughput_result.json").write_text(json.dumps({
         "inputs": {"design_id": "spec_0106"},
@@ -186,6 +193,28 @@ class TrajectoryBindingTests(unittest.TestCase):
             loaded = cost_benchmark.load_trajectory(throughput_dir, None)
         self.assertEqual(loaded["header"]["frames"], 18)
         self.assertFalse(loaded["frames_agree_with_throughput_record"])
+
+    def test_the_per_frame_box_is_reported_when_the_trajectory_carries_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            throughput_dir = write_throughput_dir(Path(directory))
+            loaded = cost_benchmark.load_trajectory(throughput_dir, None)
+        self.assertTrue(loaded["header"]["has_per_frame_unit_cell"])
+
+    def test_a_trajectory_without_a_per_frame_box_is_refused(self):
+        # The timed blocks ran under NPT, so the barostat changed the box.
+        # Imaging every frame against the topology's single starting box would
+        # be wrong for all but the frame it came from, and would be wrong
+        # silently: autoimage does not fail, it just images against the box it
+        # was given.
+        with tempfile.TemporaryDirectory() as directory:
+            throughput_dir = write_throughput_dir(
+                Path(directory), unit_cell=False
+            )
+            with self.assertRaises(cost_benchmark.MmgbsaBenchmarkError) as caught:
+                cost_benchmark.load_trajectory(throughput_dir, None)
+        message = str(caught.exception)
+        self.assertIn("no per-frame periodic box", message)
+        self.assertIn("NPT", message)
 
     def test_a_missing_trajectory_is_refused(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -35,11 +35,22 @@ Definitions used throughout
 
 from __future__ import annotations
 
+import math
 import struct
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
 SCHEMA = "mur-ligase-md-mmgbsa-cost/1"
+
+ANGSTROMS_PER_NANOMETRE = 10.0
+
+# Tolerances on a periodic box compared between two records of it. The length
+# tolerance is PDB's own three-decimal resolution in Angstroms: a box read from
+# a CRYST1 record is rounded to three decimals while the same box in a
+# serialised OpenMM system is not, so they differ in the fourth decimal for
+# that reason alone. Anything larger is a different box.
+BOX_LENGTH_TOLERANCE_ANGSTROM = 0.002
+BOX_ANGLE_TOLERANCE_DEGREES = 0.01
 
 # Residue names stripped from the trajectory before MM/GBSA. TIP3P water is
 # written as HOH by OpenMM's PDB writer and as WAT by AMBER's; both are listed
@@ -323,10 +334,19 @@ def cpptraj_script_text(
     defines it. A one-frame PDB is written alongside so the atom identity and
     ordering of the processed trajectory can be checked against the topologies
     without a trajectory reader.
+
+    The box each frame carries is what cpptraj images against; the topology's
+    single box serves only where a frame supplies none. That matters because
+    the trajectory ran under NPT, so the volume changed from frame to frame,
+    and `box` is printed into the log so the box in use is on the record
+    rather than assumed.
     """
     return "\n".join([
         f"parm {solvated_topology}",
         f"trajin {input_trajectory}",
+        # Print the box cpptraj actually read, per trajectory, so the box used
+        # for imaging is recorded rather than assumed.
+        "box",
         f"autoimage anchor {receptor_mask} fixed {peptide_mask}",
         f"strip {strip_mask}",
         f"trajout {output_trajectory} {output_format}",
@@ -374,8 +394,14 @@ def dcd_frame_count(path: Path) -> Dict[str, object]:
             raise MmgbsaCostError(
                 f"{path} is missing the DCD 'CORD' magic; got {magic!r}."
             )
-        control = struct.unpack(byte_order + "9i", handle.read(36))
+        control = struct.unpack(byte_order + "20i", handle.read(80))
         frames, first_step, save_interval = control[0], control[1], control[2]
+        # Control word 10 is CHARMM's unit-cell flag. When it is set, each
+        # frame is preceded by its own 48-byte unit cell, which is how an NPT
+        # trajectory carries the box that changed under the barostat. When it
+        # is clear, there is one box for the whole trajectory and it is the
+        # topology's.
+        has_unit_cell = bool(control[10])
         handle.seek(4 + 84 + 4)  # past the first record and its trailing length
 
         title_length = struct.unpack(byte_order + "i", handle.read(4))[0]
@@ -401,6 +427,13 @@ def dcd_frame_count(path: Path) -> Dict[str, object]:
         "save_interval_steps": int(save_interval),
         "byte_order": byte_order_label,
         "bytes": path.stat().st_size,
+        "has_per_frame_unit_cell": has_unit_cell,
+        "unit_cell_note": (
+            "CHARMM control word 10. Set means every frame carries its own "
+            "periodic box, which is what an NPT trajectory needs: the barostat "
+            "changed the volume, so one box for the whole trajectory would be "
+            "wrong for all but the frame it came from."
+        ),
         "source": "DCD header, read directly",
     }
 
@@ -459,6 +492,131 @@ def compare_atom_sequences(
         "first_mismatches": mismatches,
         "agree": len(expected) == len(actual) and not mismatches,
         "compared_on": "atom name and residue name, in file order",
+    }
+
+
+def box_lengths_and_angles(
+    vectors_nanometres: Sequence[Sequence[float]],
+) -> Dict[str, object]:
+    """Convert three periodic box vectors to AMBER's six box parameters.
+
+    OpenMM carries a periodic box as three vectors in nanometres. AMBER carries
+    it as three edge lengths in Angstroms and the three angles between them, in
+    degrees, and ParmEd's `Structure.box` takes that six-element form. The
+    conversion is done from the vectors themselves, so a triclinic or truncated
+    octahedral box converts correctly and no dimension is assumed:
+
+        a = |v1|,  b = |v2|,  c = |v3|
+        alpha = angle(v2, v3),  beta = angle(v1, v3),  gamma = angle(v1, v2)
+
+    which for a cubic box gives three equal lengths and three right angles
+    without that being a special case.
+
+    The cosine is clamped to [-1, 1] before `acos`. Two unit vectors whose dot
+    product rounds to 1.0000000000000002 are parallel, not a domain error, and
+    an orthogonal box is exactly the case where that rounding happens.
+    """
+    if len(vectors_nanometres) != 3:
+        raise MmgbsaCostError(
+            f"A periodic box needs three vectors, got "
+            f"{len(vectors_nanometres)}."
+        )
+    vectors: List[List[float]] = []
+    for index, vector in enumerate(vectors_nanometres):
+        components = [float(value) for value in vector]
+        if len(components) != 3:
+            raise MmgbsaCostError(
+                f"Box vector {index} has {len(components)} components, not 3."
+            )
+        if not all(math.isfinite(value) for value in components):
+            raise MmgbsaCostError(
+                f"Box vector {index} is not finite: {components}."
+            )
+        vectors.append(components)
+
+    def length(vector: Sequence[float]) -> float:
+        return math.sqrt(sum(value * value for value in vector))
+
+    lengths_nm = [length(vector) for vector in vectors]
+    for index, value in enumerate(lengths_nm):
+        if value <= 0:
+            raise MmgbsaCostError(
+                f"Box vector {index} has zero length; the box is degenerate "
+                "and no periodic image could be built from it."
+            )
+
+    def angle_degrees(first: Sequence[float], second: Sequence[float]) -> float:
+        dot = sum(a * b for a, b in zip(first, second))
+        cosine = dot / (length(first) * length(second))
+        return math.degrees(math.acos(max(-1.0, min(1.0, cosine))))
+
+    lengths_angstrom = [value * ANGSTROMS_PER_NANOMETRE for value in lengths_nm]
+    angles = [
+        angle_degrees(vectors[1], vectors[2]),
+        angle_degrees(vectors[0], vectors[2]),
+        angle_degrees(vectors[0], vectors[1]),
+    ]
+    return {
+        "lengths_angstrom": lengths_angstrom,
+        "angles_degrees": angles,
+        "six": lengths_angstrom + angles,
+        "lengths_nanometres": lengths_nm,
+        "volume_cubic_angstroms": abs(
+            vectors[0][0] * (vectors[1][1] * vectors[2][2]
+                             - vectors[1][2] * vectors[2][1])
+            - vectors[0][1] * (vectors[1][0] * vectors[2][2]
+                               - vectors[1][2] * vectors[2][0])
+            + vectors[0][2] * (vectors[1][0] * vectors[2][1]
+                               - vectors[1][1] * vectors[2][0])
+        ) * ANGSTROMS_PER_NANOMETRE ** 3,
+        "note": (
+            "Lengths in Angstroms and angles in degrees, as AMBER and ParmEd's "
+            "Structure.box carry them. Derived from the vectors, so a "
+            "non-orthogonal box converts correctly."
+        ),
+    }
+
+
+def boxes_agree(
+    first: Dict[str, object],
+    second: Dict[str, object],
+    length_tolerance_angstrom: float = BOX_LENGTH_TOLERANCE_ANGSTROM,
+    angle_tolerance_degrees: float = BOX_ANGLE_TOLERANCE_DEGREES,
+) -> Dict[str, object]:
+    """Compare two six-parameter boxes, edge by edge and angle by angle.
+
+    The default length tolerance is PDB's own three-decimal resolution in
+    Angstroms, and nothing more. A box read back from a PDB `CRYST1` record has
+    been rounded to three decimals, while the same box in a serialised OpenMM
+    system carries full double precision, so the two legitimately differ in the
+    fourth decimal and must not be required to match exactly. A difference
+    larger than the rounding is a different box.
+    """
+    length_differences = [
+        abs(float(a) - float(b))
+        for a, b in zip(first["lengths_angstrom"], second["lengths_angstrom"])
+    ]
+    angle_differences = [
+        abs(float(a) - float(b))
+        for a, b in zip(first["angles_degrees"], second["angles_degrees"])
+    ]
+    return {
+        "maximum_length_difference_angstrom": max(length_differences),
+        "maximum_angle_difference_degrees": max(angle_differences),
+        "length_differences_angstrom": length_differences,
+        "angle_differences_degrees": angle_differences,
+        "length_tolerance_angstrom": length_tolerance_angstrom,
+        "angle_tolerance_degrees": angle_tolerance_degrees,
+        "agree": (
+            max(length_differences) <= length_tolerance_angstrom
+            and max(angle_differences) <= angle_tolerance_degrees
+        ),
+        "tolerance_note": (
+            "The length tolerance is PDB's three-decimal resolution in "
+            "Angstroms: a box from a CRYST1 record is rounded, the same box in "
+            "a serialised system is not, and they differ in the fourth decimal "
+            "for that reason alone."
+        ),
     }
 
 
