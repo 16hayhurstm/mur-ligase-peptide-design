@@ -1,0 +1,409 @@
+# MurC–peptide MM/GBSA computational cost benchmark
+
+This measures **how long an MM/GBSA calculation takes** on the trajectory the
+throughput benchmark already produced. It is a cost measurement, not a binding
+calculation, and it runs no additional molecular dynamics.
+
+It is stage 3 of [throughput_benchmark.md](throughput_benchmark.md), which
+designed it and deliberately left it unimplemented so the decision to do it
+could be taken with the cost visible. This document describes the
+implementation.
+
+| Stage | Script | Runs where |
+| --- | --- | --- |
+| 3a. AMBER topology export | `python/export_amber_topologies.py` | Epicac, `murc-md` |
+| 3b. MM/GBSA cost measurement | `python/benchmark_mmgbsa_cost.py` | Epicac, `murc-md`, CPU |
+
+Shared helpers live in `python/mmgbsa_cost.py`, which imports nothing beyond
+the standard library, so the frame arithmetic, the input generation, the DCD
+header reading and the cost model can all be tested without AmberTools.
+
+## What this does not establish
+
+Any energy these calculations produce is an MM/GBSA estimate from **200 ps of
+unequilibrated dynamics**, sampled every 10 ps, of a system that contains
+neither the nucleotide nor the catalytic manganese ions. It is not a binding
+free energy, it is not evidence that the peptide binds, and it must never be
+reported as either.
+
+The cost stage therefore records the result files by path, size and digest and
+**does not parse an energy from them**. No energy appears anywhere in its
+output. That is deliberate: a number that is never extracted is a number that
+cannot be quoted out of context, and there is no scientific question this
+trajectory's energies could answer.
+
+## The measured MD run this consumes
+
+| | |
+| --- | --- |
+| System | `runs/md_benchmark_system_spec_0106_20261218_retry1/` |
+| Benchmark | `runs/md_throughput_spec_0106_20261218_opencl/` |
+| Total atoms | 61,593 |
+| Throughput | 51.68 ns/day, RTX A6000, OpenCL, mixed precision |
+| Timed MD | 200 ps, sampled every 10 ps |
+| Frames available | 20 |
+| `throughput_result.json` SHA-256 | `070faa420d686c73635f14333a99d0f2a25f261a9a86c60d3b58804858d67861` |
+
+The cost stage takes that digest as `--expected-throughput-result-sha256` and
+refuses to run against anything else, because the trajectory file carries no
+provenance of its own and is only part of that measurement if it came from the
+same run.
+
+## Stage 3a — AMBER topology export
+
+### The constrained-bond problem, and why `system.xml` is not read
+
+The benchmark system was built with `constraints=HBonds` and
+`rigidWater=True`. OpenMM implements a constrained bond as a **constraint**,
+not as a `HarmonicBondForce` term, so every bond involving hydrogen carries no
+force constant and no equilibrium length at all in `system.xml`. Rigid water
+has no internal bonded terms whatever. A prmtop written from that system would
+describe a molecule whose hydrogens are attached by nothing, and MM/GBSA would
+evaluate it without complaint.
+
+So this stage does not read `system.xml` for parameters. It re-runs
+`createSystem` on the same topology, with the same two force-field files, and
+`constraints=None, rigidWater=False, nonbondedMethod=NoCutoff`. That is the
+same force-field assignment, re-expressed with the X-H bonds present as bonded
+terms; it is not a second parameterisation.
+
+The substitution is then made **visible rather than asserted**. The manifest
+records, for the benchmark system and the export system alike, the constraint
+count, the `HarmonicBondForce` term count, and how many bonds to hydrogen each
+holds as a bonded term and as a constraint. The two systems are required to
+agree on particle count and on total charge to 1×10⁻⁵ e, and the export is
+refused outright if the re-derived system carries no bonded terms for bonds to
+hydrogen.
+
+### Four mutually consistent topologies
+
+| File | What it is | What it is for |
+| --- | --- | --- |
+| `complex_solvated.prmtop` | the full solvated system | **cpptraj only**: reading and imaging the DCD |
+| `complex_dry.prmtop` | receptor + peptide, no solvent | `-cp` |
+| `receptor_dry.prmtop` | the protein chain alone | `-rp` |
+| `peptide_dry.prmtop` | the peptide chain alone | `-lp` |
+
+The receptor and peptide prmtops are taken **from the dry complex structure
+itself**, by atom index, so they cannot drift from it. The dry complex's atom
+order is required to be the receptor followed immediately by the peptide,
+which the preparation stage guaranteed by writing the protein first, and each
+chain is required to occupy a contiguous atom range — a non-contiguous solute
+cannot be expressed as one AMBER mask.
+
+No energy is ever evaluated from `complex_solvated.prmtop`. It exists because
+cpptraj needs a topology to read the trajectory and a periodic box to image
+it.
+
+The three dry topologies are written **without a periodic box**, and any box
+they inherited from the input PDB is recorded in the manifest before being
+removed. `MMPBSA.py` refuses a periodic prmtop for a Generalised Born
+calculation, and rightly: GB is a continuum model with no box, and a box would
+reintroduce the minimum-image convention into a calculation that has no
+cutoff. The solvated topology keeps its box, which is what cpptraj images
+with.
+
+### Generalised Born model
+
+**igb=2**, Onufriev–Bashford–Case GB-OBC model I, with **mbondi2** radii.
+
+The pairing is enforced, not merely recorded. Each AMBER GB model was
+parameterised against a particular radius set, and the radii enter the Born
+integrals directly, so a prmtop carrying a different set is a mismatch rather
+than an alternative choice. `mmgbsa_cost.gb_model_record` refuses igb=2 with
+anything but mbondi2, the radii are set explicitly with ParmEd's `changeRadii`
+rather than left at a converter's default, and the `RADIUS_SET` field is read
+back from each written file — it is free text, and a converter that ignored
+the request would leave a prmtop that looks right and screens wrongly.
+
+Salt screening is set analytically to 0.15 M, matching the concentration
+requested of the preparation stage. The explicit ions are stripped before this
+stage, so the salt is represented once and in one place.
+
+**Entropy and per-residue decomposition are excluded.** Both multiply the
+cost, and a normal-mode or quasi-harmonic entropy over 20 frames of
+unequilibrated dynamics would not be meaningful in any case. The figures this
+benchmark produces are therefore a **lower bound** on a calculation that
+included either, and the cost of including them cannot be inferred from them.
+
+### What is validated, and what each check catches
+
+Every check below is run on the written files, reloaded, not on the objects in
+memory:
+
+- **Atom identity.** Atom name, element and residue name compared position by
+  position against the OpenMM topology. Residue *numbers* are deliberately not
+  compared, because a subset correctly renumbers from one. Names carry the
+  protonation state: HD1 against HE2 is the only thing that distinguishes a
+  HID from a HIE whose residues are both named HIS, so comparing names is the
+  protonation check.
+- **Per-atom charge and Lennard-Jones parameters.** Atom by atom, to 1×10⁻⁵ e,
+  not in total: two compensating errors sum to zero.
+- **1–4 interactions.** The unresolved question the project record flagged.
+  Each prmtop is reloaded, turned **back** into an OpenMM system with
+  `createSystem`, and its nonbonded exceptions compared pair by pair against
+  the original's — charge product, sigma and epsilon. Scaled 1–4 pairs, which
+  carry nonzero values, are counted separately from pure exclusions, which
+  carry zeros: a comparison that lumped them together could pass while every
+  1–4 interaction was wrong, because the exclusions always agree. Pairs are
+  matched unordered, since OpenMM may store an exception either way round.
+- **1–4 scale factors.** SCEE and SCNB are stored per dihedral type, so one
+  wrong entry changes no count. The distinct values are collected and required
+  to be ff14SB's 1.2 and 2.0; AMBER's zero entries, which mark dihedrals whose
+  1–4 pair is counted on another term, are excluded rather than failed.
+- **Complex equals receptor plus peptide.** Atom for atom on name, element and
+  residue, and charge by charge at the right index offset — not on counts.
+  Their total charges are required to sum to the complex's.
+- **No bond crosses the partition.** If one did, each subset would be missing a
+  bonded term and the complex would not be the sum of its parts.
+- **Bonded term counts.** Particles, bonds and angles are required to match
+  between the export system and the prmtop round trip. Torsion counts are
+  recorded but **not** required to be equal: OpenMM counts proper and improper
+  torsions together and AMBER splits a multi-term dihedral across entries. The
+  exception comparison is what tests the torsions' 1–4 consequences.
+- **Solute correspondence.** The solvated topology's first atoms must be the
+  dry complex's atoms in the same order, since the trajectory is indexed by the
+  first and the energies by the second.
+
+### If validation fails
+
+The stage **stops**, records every discrepancy in `topology_manifest.json`
+with `validated: false`, and writes `tleap_alternative.txt` proposing a tleap
+route to the same topologies.
+
+It does not fall back to tleap and it does not adjust the force field to make a
+check pass. tleap is a **second parameterisation** of the same complex, and a
+second parameterisation that has not been shown to agree with the first atom
+for atom is a different force-field assignment whatever its atom types are
+called. The proposal lists what would have to be checked first — that every
+protonation state OpenMM chose is already named in the PDB, that the atom
+order matches, that the charges agree to the same tolerance, that the
+disulfide perception agrees — and it is a decision for the project record,
+not a configuration switch.
+
+The cost stage refuses any topology directory whose manifest does not say
+`validated: true`.
+
+## Stage 3b — trajectory processing and timed runs
+
+### Trajectory preprocessing
+
+cpptraj, in this order, which matters:
+
+    parm complex_solvated.prmtop
+    trajin timed_blocks.dcd
+    autoimage anchor :1-463 fixed :464-471
+    strip :WAT,HOH,NA,Na+,CL,Cl-
+    trajout complex_dry_imaged.dcd dcd
+    trajout processed_frame_1.pdb pdb onlyframes 1
+
+**Imaging comes first, and it is not cosmetic.** The trajectory was run under
+periodic boundary conditions, so the peptide can be wrapped into a neighbouring
+image and sit a box length from the receptor it is bound to. MM/GBSA would then
+be computed on a separated pair and would report a near-zero interaction
+without failing anywhere. `autoimage` anchored on the receptor, with the
+peptide held fixed to it, reassembles the complex around the receptor.
+Stripping comes second because imaging needs the box the solvent defines.
+
+The masks are generated from the exported topology itself, not from the
+preparation stage's zero-based atom partition, so the one-based conversion is
+made once and in one place.
+
+### How the processed trajectory is verified
+
+Three ways, because each catches what the others miss:
+
+1. The **input** DCD's frame and atom counts are read from its own header by
+   `mmgbsa_cost.dcd_frame_count`, using the standard library, rather than
+   computed from the step count and save interval. A trajectory truncated by
+   an interrupted run would pass the arithmetic and fail here.
+2. The **processed** DCD's header gives its frame and atom counts
+   independently of cpptraj's log. (This is why DCD is the default output
+   format; NetCDF is available but its counts can then only be attested by the
+   log and the PDB.)
+3. The one-frame PDB cpptraj writes alongside is compared **atom name by atom
+   name** against `complex_dry.pdb`, which was written from the same ParmEd
+   structure as `complex_dry.prmtop`. The right atoms in the wrong order parse
+   perfectly, hold the right count and give a wrong energy; only this
+   comparison catches that.
+
+A disagreement between the processed header's atom count and the first frame's
+is fatal, as is any atom mismatch.
+
+### Frame selection
+
+20 frames are available. The two runs use:
+
+| Run | Snapshots | `startframe` | `endframe` | `interval` | Frames |
+| --- | --- | --- | --- | --- | --- |
+| `snapshots_05` | 5 | 1 | 17 | 4 | 1, 5, 9, 13, 17 |
+| `snapshots_20` | 20 | 1 | 20 | 1 | 1–20 |
+
+The 5-frame set is a **subset** of the 20-frame set, which is checked rather
+than assumed (`mmgbsa_cost.selections_are_nested`). That is what makes the two
+durations comparable: they differ in how many of the same frames were used, so
+the difference is attributable to the snapshot count and not to which
+structures were chosen. A non-nested pair is recorded as a warning.
+
+The realised frame count is computed from the three numbers and required to
+equal the request. A selection that silently yielded a different number would
+not fail — it would produce a cost per snapshot wrong by exactly that ratio.
+After each run, the frames the calculation *actually* processed are counted
+from the rows of its per-frame energy CSV, and a disagreement with the request
+is recorded as a failure for that run.
+
+### Serial CPU timing
+
+Serial `MMPBSA.py`, never `MMPBSA.py.MPI`. The child environment sets
+`OMP_NUM_THREADS`, `MKL_NUM_THREADS`, `OPENBLAS_NUM_THREADS` and
+`NUMEXPR_NUM_THREADS` to 1, because the serial driver calls into sander and
+into numerical libraries that would otherwise take every core they can see —
+which would make "serial CPU timing" untrue without changing anything visible
+in the output.
+
+The two runs execute one after another and **never concurrently**: concurrent
+runs would measure contention. Recorded with the timings: the machine's core
+count, the cores this process may actually use (`sched_getaffinity`, which an
+affinity mask or a cgroup can make smaller than the machine's), the thread
+variables set, and the load average read at the start of the stage — evidence
+about the machine's state, not a guarantee that nothing else ran.
+
+Each run gets a **fresh directory**. That is not tidiness: `MMPBSA.py` writes
+temporary files with fixed names into its working directory, so two runs
+sharing one would time the second reading the first's leavings.
+
+### The cost model
+
+A straight line through the measured (snapshots, seconds) points:
+
+    seconds = fixed_overhead_seconds + marginal_seconds_per_snapshot × snapshots
+
+The slope is the marginal cost of one more snapshot; the intercept is the work
+done once per invocation — process start, topology reading, trajectory
+indexing, writing outputs. The naive quotient `seconds / snapshots` is reported
+for each run as well, because that is the number a reader computes if the model
+is absent, and the two differ by exactly the overhead.
+
+**Two points determine a line exactly and therefore cannot show that the cost
+is linear in the snapshot count.** `linearity_checked` is `false` whenever
+fewer than three distinct counts were measured, and the summary says so in
+those words. A negative intercept is reported with a warning rather than
+clipped: no fixed cost can be negative, so it means the measurements do not
+support the model — most often CPU contention, or a snapshot count too small
+for the timing to be stable. A failed run's duration is excluded from the fit,
+because it is the duration of a failure.
+
+Projections to 50, 100 and 500 snapshots are recorded, each marked when it
+extrapolates beyond what was measured.
+
+## Recorded for each run
+
+Topology preparation time (from stage 3a's own record), trajectory processing
+time, and each MM/GBSA run's wall-clock seconds; requested and actual snapshot
+counts; CPU allocation; `MMPBSA.py`, cpptraj, ParmEd, OpenMM, Gemmi, NumPy and
+Python versions; the complete input file text; the exact command; return codes;
+every failure and warning; and SHA-256 digests of every input and output,
+including the four prmtops, the cpptraj script, the processed trajectory and
+the result files.
+
+## Testing
+
+Run on the Mac, with Gemmi and NumPy and no MD environment — **72 tests**:
+
+- `tests/test_mmgbsa_cost.py` (55): the masks and their one-based refusals;
+  frame selection, including that the realised count equals the request across
+  every combination of up to 40 frames, the refusal to reuse a frame, and the
+  nesting of the 5- and 20-snapshot sets; the GB model's refusal of mismatched
+  radii; the generated MMPBSA and cpptraj input, including that imaging
+  precedes stripping; DCD header reading against hand-built headers in both
+  byte orders and with a variable-length title block, which is what stops a
+  fixed-offset parser reading a plausible wrong number; atom-sequence
+  comparison, including a reordering that preserves the count; per-frame CSV
+  frame counting; and the cost model against values worked out by hand and
+  stated in each test — 5 snapshots in 100 s and 20 in 280 s giving 12 s per
+  snapshot and 40 s of overhead, with the naive 20 s and 14 s quotients
+  reported beside them.
+- `tests/test_mmgbsa_benchmark_inputs.py` (17): the guards that decide whether
+  a timing run may start — refusal of topologies that failed validation, of a
+  prmtop replaced after export, of a missing reference PDB, of a trajectory
+  that is not the recorded one, and of an existing output directory, plus the
+  serial-thread environment and the CPU allocation record.
+
+Requires the Epicac `murc-md` environment and skips without it — **30 tests**:
+
+- `tests/test_amber_export.py`: chain contiguity; the constrained-hydrogen
+  counts on hand-built systems, including that a constrained system carries
+  zero bonded terms for its X-H bonds; per-atom parameter comparison,
+  including compensating charge errors that a total would miss; the 1–4
+  exception comparison, including a changed scale factor, a missing pair and
+  unordered pair matching; the scale-factor check, including that a single
+  wrong entry among many is caught and that AMBER's zero entries are not;
+  signature comparison, including a HID/HIE tautomer difference; the digest
+  binding to the prepared system; the overwrite refusals; and the tleap
+  proposal's contents. **These have not been executed anywhere yet.**
+
+Nothing in either suite runs cpptraj, `MMPBSA.py`, a simulation or a real
+parameterisation. Exporting the real topologies and timing the real runs are
+integration checks on Epicac, where the prepared system and the trajectory
+actually are.
+
+## Commands to run on Epicac
+
+From the repository root, with `conda activate murc-md`. Both scripts refuse an
+existing output directory, so use a fresh one each time. Everything under
+`runs/` is Git-ignored and is not backed up.
+
+First, the tests that need this environment:
+
+    python -m unittest discover -s tests -t tests \
+        -p test_amber_export.py -v
+
+Then stage 3a, the topology export (CPU, minutes):
+
+    python python/export_amber_topologies.py \
+      --system-dir runs/md_benchmark_system_spec_0106_20261218_retry1 \
+      --out-dir    runs/mmgbsa_topologies_20261219 \
+      --protein-chain A \
+      --peptide-chain P \
+      --igb 2 \
+      --radius-set mbondi2 \
+      --salt-concentration-molar 0.15
+
+Check `validated` in the printed summary before going on. If it is `false`,
+read `runs/mmgbsa_topologies_20261219/tleap_alternative.txt` and the
+`validation` section of `topology_manifest.json`, and **stop**: the discrepancy
+is a decision for the project record, not something to work around.
+
+Then stage 3b, the timed runs (CPU, serial):
+
+    python python/benchmark_mmgbsa_cost.py \
+      --topology-dir   runs/mmgbsa_topologies_20261219 \
+      --throughput-dir runs/md_throughput_spec_0106_20261218_opencl \
+      --out-dir        runs/mmgbsa_cost_20261219 \
+      --expected-throughput-result-sha256 \
+        070faa420d686c73635f14333a99d0f2a25f261a9a86c60d3b58804858d67861 \
+      --snapshot-counts 5 20 \
+      --projection-counts 50 100 500 \
+      --processed-trajectory-format dcd \
+      --run-timeout-seconds 7200
+
+Outputs: `mmgbsa_cost_result.json`, `mmgbsa_cost_summary.txt`, the cpptraj
+script and log, the processed trajectory, and one directory per run holding its
+input file, its stdout and stderr, and its result files.
+
+### Duration is not known in advance
+
+No comparable MM/GBSA run has been measured in this project, so the two-hour
+per-subprocess default is a bound, not an estimate. Twenty snapshots of a
+7,000-atom dry complex at igb=2 would conventionally be minutes rather than
+hours, but that is a general expectation and not a measurement of this machine.
+If a run hits the timeout it is recorded as a failure with its duration, and
+the limit can be raised with `--run-timeout-seconds`.
+
+### Before reading the output
+
+The processing time is the result. The energies are not, and they are not in
+the result file. If the project later wants an MM/GBSA estimate that means
+something, it needs an equilibrated trajectory, far denser sampling, the
+nucleotide and the metals present with agreed parameters, and controls — each
+of which is a separate decision, and none of which this benchmark supplies.

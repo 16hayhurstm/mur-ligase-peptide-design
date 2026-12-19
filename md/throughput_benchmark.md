@@ -5,13 +5,14 @@ MurC–peptide complex on Epicac. It is a feasibility measurement, not a
 production simulation, not an equilibration, and not an assessment of binding.
 
 Two executable stages, plus a post-processing stage that is designed here and
-deliberately not implemented:
+implemented separately:
 
 | Stage | Script | Runs where |
 | --- | --- | --- |
 | 1. System preparation | `python/prepare_md_peptide_system.py` | Epicac, `murc-md` |
 | 2. Throughput measurement | `python/benchmark_md_throughput.py` | Epicac, `murc-md`, GPU |
-| 3. MM/GBSA compatibility | not implemented; see below | — |
+| 3a. AMBER topology export | `python/export_amber_topologies.py` | Epicac, `murc-md` |
+| 3b. MM/GBSA cost measurement | `python/benchmark_mmgbsa_cost.py` | Epicac, `murc-md`, CPU |
 
 Shared, dependency-light helpers live in `python/md_complex_checks.py`
 (Gemmi and NumPy only) and `python/md_throughput.py` (standard library only),
@@ -242,11 +243,16 @@ and per-block durations; completed step counts; steps per second and ns/day per
 block and in aggregate; trajectory size and storage per simulated nanosecond;
 and every failure, warning and early termination.
 
-## Stage 3 — MM/GBSA compatibility, designed and not implemented
+## Stage 3 — MM/GBSA compatibility, designed here and implemented separately
 
-**Not implemented, and not run.** What follows is the minimum additional work
-identified, so the decision about whether to do it can be taken with the cost
-visible. Any energy such a stage computed would be an MM/GBSA estimate from a
+**Implemented, and not run.** What follows is the design: the minimum
+additional work identified, so the decision about whether to do it could be
+taken with the cost visible. It is now implemented in
+[mmgbsa_cost_benchmark.md](mmgbsa_cost_benchmark.md), which records what was
+built against each item below and resolves the unresolved decision at the end
+of this section. Nothing has been executed on Epicac.
+
+Any energy such a stage computed would be an MM/GBSA estimate from a
 short, unequilibrated trajectory of a system missing its nucleotide and its
 catalytic metals. It would not be a binding affinity and must never be reported
 as one.
@@ -275,7 +281,11 @@ The minimum additional work:
 3. **A trajectory cpptraj can read, with solvent stripped.** `MMPBSA.py` strips
    solvent itself given `-sp` alongside `-cp`, `-rp` and `-lp`. DCD is readable
    by cpptraj, so the benchmark's own trajectory would serve, at a 10 ps
-   interval that is far too coarse for an ensemble average.
+   interval that is far too coarse for an ensemble average. The implemented
+   stage strips with cpptraj explicitly instead, because the trajectory must
+   also be **imaged** first: under periodic boundary conditions the peptide can
+   be wrapped into a neighbouring image a box length from the receptor, and
+   MM/GBSA would then report a near-zero interaction without failing.
 
 What can be validated without running MM/GBSA, and should be:
 
@@ -287,14 +297,22 @@ What can be validated without running MM/GBSA, and should be:
   the same tolerance the preparation stage uses;
 - that `MMPBSA.py` is on `PATH` and reports a version.
 
-**An unresolved decision, not a recommendation.** Writing prmtops from an
-OpenMM `System` through ParmEd reconstructs the nonbonded exceptions, and
-whether it reproduces ff14SB's 1-4 scaling exactly for this system is something
-to be checked, not assumed. The alternative is to build the AMBER topologies
-directly with `tleap` from `complex_hydrogens.pdb` and then require them to agree
-with the OpenMM system atom for atom. That route avoids the reconstruction
-entirely but introduces a second parameterisation that must be shown to match.
-Which route to take is a decision for the project record.
+**The decision, as taken.** Writing prmtops from an OpenMM `System` through
+ParmEd reconstructs the nonbonded exceptions, and whether it reproduces
+ff14SB's 1-4 scaling exactly for this system is something to be checked, not
+assumed. The alternative is to build the AMBER topologies directly with
+`tleap` from `complex_hydrogens.pdb` and then require them to agree with the
+OpenMM system atom for atom. That route avoids the reconstruction entirely but
+introduces a second parameterisation that must be shown to match.
+
+The implemented route is ParmEd, with the reconstruction **checked rather than
+trusted**: each written prmtop is reloaded, turned back into an OpenMM system,
+and its nonbonded exceptions compared pair by pair against the original's, with
+scaled 1-4 pairs counted apart from pure exclusions. If that comparison fails,
+the export stops, records the discrepancy and writes a `tleap` proposal for the
+project record; it does not fall back, because a second parameterisation that
+has not been shown to agree atom for atom is a different force-field
+assignment. See [mmgbsa_cost_benchmark.md](mmgbsa_cost_benchmark.md).
 
 ## Testing
 

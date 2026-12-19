@@ -24,11 +24,23 @@ UMA chemical preparation is scripted; see ligand_preparation.md.
 A separate protein-and-peptide throughput benchmark is scripted; see
 throughput_benchmark.md. It excludes UMA, ANP, manganese and the
 crystallographic waters so that ff14SB alone covers the system, and it
-measures computational cost only. It has not been run.
+measures computational cost only. Stages 1 and 2 have been run on Epicac for
+design spec_0106: 61,593 atoms, 51.68 ns/day on the RTX A6000 through OpenCL
+mixed precision, 200 ps of timed MD sampled every 10 ps, no integration
+failures.
+
+The MM/GBSA processing-cost benchmark that consumes that trajectory is
+scripted; see mmgbsa_cost_benchmark.md. It exports AMBER topologies from the
+OpenMM force-field assignment and times serial CPU MMPBSA.py runs over 5 and
+20 snapshots. It has not been run. It measures processing time only, parses no
+energy, and the trajectory it would use is too short and too coarsely sampled,
+and the system too incomplete, for any energy from it to bear on binding.
 
 The initial UMA model uses charge -3, annotated at pH 7.4. ANP
 protonation, force-field parameters, manganese treatment and protein
-protonation remain to be finalised. No MD has been run.
+protonation remain to be finalised. The only MD run so far is the throughput
+benchmark above, which excludes all four and is a cost measurement; no MD of
+the catalytic complex has been run.
 
 Environment records and preparation manifests are under
 uma_pilot_20261207/. Large simulation outputs will be stored separately.

@@ -1,0 +1,614 @@
+"""Tests for the MM/GBSA cost arithmetic, frame selection and input generation.
+
+These run anywhere: `mmgbsa_cost` imports nothing beyond the standard library,
+so no AmberTools, OpenMM or ParmEd installation is needed. What cannot be
+tested without them lives in `test_amber_export.py`, which skips.
+
+Every expected value here is worked out by hand and stated in the test, so a
+test that agrees with a wrong implementation would have to agree with the
+wrong arithmetic too. Nothing here runs MMPBSA.py, cpptraj or a simulation.
+"""
+
+from __future__ import annotations
+
+import struct
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPOSITORY_ROOT / "python"))
+
+import mmgbsa_cost  # noqa: E402
+
+
+def write_dcd_header(
+    path: Path,
+    frames: int,
+    atoms: int,
+    first_step: int = 0,
+    save_interval: int = 5000,
+    titles: int = 2,
+    byte_order: str = "<",
+) -> Path:
+    """Write a DCD file's three header records, with no coordinate frames.
+
+    `dcd_frame_count` reads only the header, so a file with no coordinates is
+    enough to test it, and building one by hand is how the expected frame and
+    atom counts are known independently of any trajectory writer.
+    """
+    control = [frames, first_step, save_interval] + [0] * 17
+    payload = b"CORD" + struct.pack(byte_order + "20i", *control)
+    assert len(payload) == 84
+    title_block = struct.pack(byte_order + "i", titles) + b" " * (80 * titles)
+    with path.open("wb") as handle:
+        handle.write(struct.pack(byte_order + "i", 84))
+        handle.write(payload)
+        handle.write(struct.pack(byte_order + "i", 84))
+        handle.write(struct.pack(byte_order + "i", len(title_block)))
+        handle.write(title_block)
+        handle.write(struct.pack(byte_order + "i", len(title_block)))
+        handle.write(struct.pack(byte_order + "i", 4))
+        handle.write(struct.pack(byte_order + "i", atoms))
+        handle.write(struct.pack(byte_order + "i", 4))
+    return path
+
+
+class MaskTests(unittest.TestCase):
+    """The masks handed to cpptraj and to MMPBSA.py."""
+
+    def test_the_strip_mask_names_both_water_conventions_and_the_ions(self):
+        mask = mmgbsa_cost.solvent_strip_mask()
+        self.assertTrue(mask.startswith(":"))
+        for name in ("WAT", "HOH", "NA", "CL"):
+            self.assertIn(name, mask)
+
+    def test_an_empty_strip_mask_is_refused(self):
+        with self.assertRaises(mmgbsa_cost.MmgbsaCostError):
+            mmgbsa_cost.solvent_strip_mask([])
+
+    def test_a_residue_range_mask_is_one_based_and_inclusive(self):
+        self.assertEqual(mmgbsa_cost.residue_range_mask(1, 463), ":1-463")
+        self.assertEqual(mmgbsa_cost.residue_range_mask(464, 471), ":464-471")
+
+    def test_a_zero_based_first_residue_is_refused(self):
+        # Zero is the commonest way the index convention goes wrong: the
+        # preparation stage records zero-based atom indices, and a mask built
+        # from one without adding one selects the wrong residue throughout.
+        with self.assertRaises(mmgbsa_cost.MmgbsaCostError) as caught:
+            mmgbsa_cost.residue_range_mask(0, 463)
+        self.assertIn("one-based", str(caught.exception))
+
+    def test_a_reversed_range_is_refused(self):
+        with self.assertRaises(mmgbsa_cost.MmgbsaCostError):
+            mmgbsa_cost.residue_range_mask(471, 464)
+
+
+class FrameSelectionTests(unittest.TestCase):
+    """Choosing frames from the 20 the trajectory holds."""
+
+    def test_five_snapshots_from_twenty_frames_take_every_fourth(self):
+        # 20 frames available, 5 wanted: interval 20 // 5 = 4, so frames
+        # 1, 5, 9, 13 and 17, ending at 1 + 4 * 4 = 17.
+        selection = mmgbsa_cost.frame_selection(20, 5)
+        self.assertEqual(selection["interval"], 4)
+        self.assertEqual(selection["start_frame"], 1)
+        self.assertEqual(selection["end_frame"], 17)
+        self.assertEqual(selection["frames"], [1, 5, 9, 13, 17])
+
+    def test_twenty_snapshots_from_twenty_frames_take_every_frame(self):
+        selection = mmgbsa_cost.frame_selection(20, 20)
+        self.assertEqual(selection["interval"], 1)
+        self.assertEqual(selection["end_frame"], 20)
+        self.assertEqual(selection["frames"], list(range(1, 21)))
+
+    def test_the_realised_count_always_equals_the_request(self):
+        # The realised count is what the cost per snapshot is divided by, so
+        # it is checked across a range rather than at the two sizes used.
+        for total in range(1, 41):
+            for requested in range(1, total + 1):
+                selection = mmgbsa_cost.frame_selection(total, requested)
+                self.assertEqual(len(selection["frames"]), requested)
+                self.assertLessEqual(selection["end_frame"], total)
+
+    def test_requesting_more_snapshots_than_frames_is_refused(self):
+        with self.assertRaises(mmgbsa_cost.MmgbsaCostError) as caught:
+            mmgbsa_cost.frame_selection(20, 21)
+        self.assertIn("only 20 frames", str(caught.exception))
+
+    def test_an_empty_trajectory_is_refused(self):
+        with self.assertRaises(mmgbsa_cost.MmgbsaCostError):
+            mmgbsa_cost.frame_selection(0, 5)
+
+    def test_a_non_positive_snapshot_count_is_refused(self):
+        with self.assertRaises(mmgbsa_cost.MmgbsaCostError):
+            mmgbsa_cost.frame_selection(20, 0)
+
+    def test_a_start_frame_accounts_for_the_frames_it_skips(self):
+        # From frame 5 of 20 there are 16 frames, so 4 snapshots take every
+        # fourth: 5, 9, 13, 17.
+        selection = mmgbsa_cost.frame_selection(20, 4, start_frame=5)
+        self.assertEqual(selection["frames"], [5, 9, 13, 17])
+
+    def test_the_five_and_twenty_snapshot_selections_are_nested(self):
+        # This is what makes the two durations comparable: the smaller run
+        # processes a subset of the larger run's frames, so the difference is
+        # the extra snapshots and not a different set of structures.
+        nesting = mmgbsa_cost.selections_are_nested([
+            mmgbsa_cost.frame_selection(20, 5),
+            mmgbsa_cost.frame_selection(20, 20),
+        ])
+        self.assertTrue(nesting["nested"])
+
+    def test_non_nested_selections_are_reported_as_such(self):
+        nesting = mmgbsa_cost.selections_are_nested([
+            {"frames": [2, 6]},
+            {"frames": [1, 5, 9, 13]},
+        ])
+        self.assertFalse(nesting["nested"])
+
+
+class GbModelTests(unittest.TestCase):
+    """The Generalised Born model and the radii that belong to it."""
+
+    def test_the_default_is_igb_two_with_mbondi_two_radii(self):
+        model = mmgbsa_cost.gb_model_record()
+        self.assertEqual(model["igb"], 2)
+        self.assertEqual(model["radius_set"], "mbondi2")
+        self.assertIn("Onufriev", model["model"])
+
+    def test_entropy_and_decomposition_are_recorded_as_excluded(self):
+        model = mmgbsa_cost.gb_model_record()
+        self.assertFalse(model["entropy"])
+        self.assertFalse(model["per_residue_decomposition"])
+
+    def test_a_radius_set_that_does_not_match_the_model_is_refused(self):
+        # The GB models were parameterised against particular radii; pairing
+        # igb=2 with mbondi is a mismatch, not an alternative setting.
+        with self.assertRaises(mmgbsa_cost.MmgbsaCostError) as caught:
+            mmgbsa_cost.gb_model_record(igb=2, radius_set="mbondi")
+        self.assertIn("mbondi2", str(caught.exception))
+
+    def test_igb_five_also_takes_mbondi_two(self):
+        model = mmgbsa_cost.gb_model_record(igb=5, radius_set="mbondi2")
+        self.assertEqual(model["igb"], 5)
+
+    def test_an_unknown_gb_model_is_refused(self):
+        with self.assertRaises(mmgbsa_cost.MmgbsaCostError):
+            mmgbsa_cost.gb_model_record(igb=3, radius_set="mbondi2")
+
+    def test_a_negative_salt_concentration_is_refused(self):
+        with self.assertRaises(mmgbsa_cost.MmgbsaCostError):
+            mmgbsa_cost.gb_model_record(salt_concentration_molar=-0.15)
+
+
+class InputGenerationTests(unittest.TestCase):
+    """The text handed to MMPBSA.py and to cpptraj."""
+
+    def test_the_mmpbsa_input_carries_the_selection_and_the_model(self):
+        selection = mmgbsa_cost.frame_selection(20, 5)
+        text = mmgbsa_cost.mmpbsa_input_text(
+            selection, mmgbsa_cost.gb_model_record(), "five snapshots"
+        )
+        self.assertIn("startframe=1,", text)
+        self.assertIn("endframe=17,", text)
+        self.assertIn("interval=4,", text)
+        self.assertIn("igb=2,", text)
+        self.assertIn("saltcon=0.15,", text)
+
+    def test_the_mmpbsa_input_switches_entropy_off_explicitly(self):
+        # Explicitly, rather than by relying on the default: the input file is
+        # the record of what was asked for, and a default can change between
+        # AmberTools versions.
+        text = mmgbsa_cost.mmpbsa_input_text(
+            mmgbsa_cost.frame_selection(20, 5),
+            mmgbsa_cost.gb_model_record(),
+            "five snapshots",
+        )
+        self.assertIn("entropy=0,", text)
+
+    def test_cpptraj_images_before_it_strips(self):
+        # Imaging needs the solvent box, and the peptide must be reassembled
+        # with the receptor before anything is removed. If strip came first
+        # the complex could be evaluated across a periodic boundary.
+        text = mmgbsa_cost.cpptraj_script_text(
+            solvated_topology="complex_solvated.prmtop",
+            input_trajectory="timed_blocks.dcd",
+            output_trajectory="complex_dry_imaged.dcd",
+            output_format="dcd",
+            reference_pdb="processed_frame_1.pdb",
+            receptor_mask=":1-463",
+            peptide_mask=":464-471",
+            strip_mask=":WAT,HOH,NA,CL",
+        )
+        lines = text.splitlines()
+        autoimage = next(i for i, line in enumerate(lines) if "autoimage" in line)
+        strip = next(i for i, line in enumerate(lines) if line.startswith("strip"))
+        trajin = next(i for i, line in enumerate(lines) if line.startswith("trajin"))
+        self.assertLess(trajin, autoimage)
+        self.assertLess(autoimage, strip)
+
+    def test_cpptraj_anchors_the_image_on_the_receptor(self):
+        text = mmgbsa_cost.cpptraj_script_text(
+            solvated_topology="t.prmtop",
+            input_trajectory="in.dcd",
+            output_trajectory="out.dcd",
+            output_format="dcd",
+            reference_pdb="frame.pdb",
+            receptor_mask=":1-463",
+            peptide_mask=":464-471",
+            strip_mask=":WAT",
+        )
+        self.assertIn("autoimage anchor :1-463 fixed :464-471", text)
+
+    def test_cpptraj_writes_a_one_frame_pdb_for_the_atom_check(self):
+        text = mmgbsa_cost.cpptraj_script_text(
+            solvated_topology="t.prmtop",
+            input_trajectory="in.dcd",
+            output_trajectory="out.dcd",
+            output_format="dcd",
+            reference_pdb="frame.pdb",
+            receptor_mask=":1-463",
+            peptide_mask=":464-471",
+            strip_mask=":WAT",
+        )
+        self.assertIn("trajout frame.pdb pdb onlyframes 1", text)
+
+
+class DcdHeaderTests(unittest.TestCase):
+    """Reading frame and atom counts from a DCD file's own header."""
+
+    def test_the_frame_and_atom_counts_are_read_from_the_header(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_dcd_header(
+                Path(directory) / "timed_blocks.dcd", frames=20, atoms=61593
+            )
+            header = mmgbsa_cost.dcd_frame_count(path)
+        self.assertEqual(header["frames"], 20)
+        self.assertEqual(header["atoms"], 61593)
+        self.assertEqual(header["byte_order"], "little")
+
+    def test_a_big_endian_header_is_read_too(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_dcd_header(
+                Path(directory) / "big.dcd", frames=7, atoms=11, byte_order=">"
+            )
+            header = mmgbsa_cost.dcd_frame_count(path)
+        self.assertEqual(header["frames"], 7)
+        self.assertEqual(header["atoms"], 11)
+        self.assertEqual(header["byte_order"], "big")
+
+    def test_a_longer_title_block_does_not_shift_the_atom_count(self):
+        # The title block is variable length, so the atom count's position is
+        # not fixed. A parser that assumed a fixed offset would read a
+        # plausible wrong number rather than fail.
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_dcd_header(
+                Path(directory) / "titled.dcd", frames=20, atoms=7102, titles=6
+            )
+            header = mmgbsa_cost.dcd_frame_count(path)
+        self.assertEqual(header["frames"], 20)
+        self.assertEqual(header["atoms"], 7102)
+
+    def test_a_file_that_is_not_a_dcd_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "not.dcd"
+            path.write_bytes(b"this is not a trajectory at all")
+            with self.assertRaises(mmgbsa_cost.MmgbsaCostError) as caught:
+                mmgbsa_cost.dcd_frame_count(path)
+        self.assertIn("84-byte header", str(caught.exception))
+
+    def test_a_missing_trajectory_is_refused(self):
+        with self.assertRaises(mmgbsa_cost.MmgbsaCostError):
+            mmgbsa_cost.dcd_frame_count(Path("absent_trajectory.dcd"))
+
+    def test_a_header_claiming_no_frames_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_dcd_header(
+                Path(directory) / "empty.dcd", frames=0, atoms=10
+            )
+            with self.assertRaises(mmgbsa_cost.MmgbsaCostError):
+                mmgbsa_cost.dcd_frame_count(path)
+
+
+class AtomCorrespondenceTests(unittest.TestCase):
+    """Checking the processed trajectory holds the topology's atoms."""
+
+    PDB = (
+        "ATOM      1  N   MET A   1      11.104  13.207   2.100  1.00  0.00\n"
+        "ATOM      2  CA  MET A   1      11.804  13.907   2.800  1.00  0.00\n"
+        "ATOM      3  HA  MET A   1      12.104  14.207   3.100  1.00  0.00\n"
+        "TER\n"
+        "END\n"
+    )
+
+    def test_atom_names_and_residues_are_read_in_file_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "frame.pdb"
+            path.write_text(self.PDB)
+            atoms = mmgbsa_cost.count_pdb_atom_records(path)
+        self.assertEqual([atom["name"] for atom in atoms], ["N", "CA", "HA"])
+        self.assertEqual(atoms[0]["residue_name"], "MET")
+
+    def test_a_pdb_with_no_atoms_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "empty.pdb"
+            path.write_text("REMARK nothing here\nEND\n")
+            with self.assertRaises(mmgbsa_cost.MmgbsaCostError):
+                mmgbsa_cost.count_pdb_atom_records(path)
+
+    def test_identical_atom_sequences_agree(self):
+        atoms = [
+            {"name": "N", "residue_name": "MET", "residue_number": "1"},
+            {"name": "CA", "residue_name": "MET", "residue_number": "1"},
+        ]
+        comparison = mmgbsa_cost.compare_atom_sequences(
+            atoms, list(atoms), "topology", "trajectory"
+        )
+        self.assertTrue(comparison["agree"])
+
+    def test_a_reordering_that_preserves_the_count_is_caught(self):
+        # The error this exists to catch: the right atoms in the wrong order
+        # parse perfectly, hold the right count, and give a wrong energy.
+        expected = [
+            {"name": "N", "residue_name": "MET", "residue_number": "1"},
+            {"name": "CA", "residue_name": "MET", "residue_number": "1"},
+        ]
+        actual = list(reversed(expected))
+        comparison = mmgbsa_cost.compare_atom_sequences(
+            expected, actual, "topology", "trajectory"
+        )
+        self.assertFalse(comparison["agree"])
+        self.assertTrue(comparison["counts_agree"])
+        self.assertEqual(comparison["mismatched_positions"], 2)
+
+    def test_a_differing_count_is_reported(self):
+        expected = [{"name": "N", "residue_name": "MET", "residue_number": "1"}]
+        comparison = mmgbsa_cost.compare_atom_sequences(
+            expected, [], "topology", "trajectory"
+        )
+        self.assertFalse(comparison["agree"])
+        self.assertFalse(comparison["counts_agree"])
+
+
+class PerFrameCsvTests(unittest.TestCase):
+    """Counting the frames a calculation actually processed."""
+
+    def csv_text(self, frame_numbers, tables=2):
+        lines = []
+        for table in range(tables):
+            lines.append(f"Complex Energy Terms table {table}")
+            lines.append("Frame #,BOND,ANGLE,DIHED,VDWAALS,EEL,EGB,ESURF")
+            for frame in frame_numbers:
+                lines.append(
+                    f"{frame},1.0,2.0,3.0,4.0,5.0,6.0,7.0"
+                )
+            lines.append("")
+        return "\n".join(lines) + "\n"
+
+    def test_the_frame_rows_of_each_table_are_counted(self):
+        counted = mmgbsa_cost.count_energy_csv_frames(
+            self.csv_text([1, 5, 9, 13, 17])
+        )
+        self.assertEqual(counted["frames"], 5)
+        self.assertEqual(counted["tables_found"], 2)
+        self.assertTrue(counted["tables_agree"])
+
+    def test_twenty_frames_are_counted_as_twenty(self):
+        counted = mmgbsa_cost.count_energy_csv_frames(
+            self.csv_text(list(range(1, 21)))
+        )
+        self.assertEqual(counted["frames"], 20)
+
+    def test_tables_of_different_lengths_are_reported_as_disagreeing(self):
+        text = (
+            "Complex\nFrame #,EEL\n1,1.0\n2,2.0\n\n"
+            "Receptor\nFrame #,EEL\n1,1.0\n\n"
+        )
+        counted = mmgbsa_cost.count_energy_csv_frames(text)
+        self.assertFalse(counted["tables_agree"])
+        self.assertEqual(counted["rows_per_table"], [2, 1])
+
+    def test_a_file_with_no_frame_rows_is_refused(self):
+        with self.assertRaises(mmgbsa_cost.MmgbsaCostError):
+            mmgbsa_cost.count_energy_csv_frames(
+                "Complex Energy Terms\nFrame #,EEL\n\n"
+            )
+
+
+class CostModelTests(unittest.TestCase):
+    """Separating fixed overhead from the marginal cost of a snapshot."""
+
+    def runs(self, first_seconds, second_seconds, first=5, second=20):
+        return [
+            {
+                "label": "snapshots_05",
+                "actual_snapshots": first,
+                "wall_clock_seconds": first_seconds,
+                "failure": None,
+            },
+            {
+                "label": "snapshots_20",
+                "actual_snapshots": second,
+                "wall_clock_seconds": second_seconds,
+                "failure": None,
+            },
+        ]
+
+    def test_two_points_give_the_line_through_them(self):
+        # 5 snapshots in 100 s and 20 in 280 s: the slope is
+        # (280 - 100) / (20 - 5) = 12 s per snapshot, and the intercept is
+        # 100 - 5 * 12 = 40 s of fixed overhead.
+        model = mmgbsa_cost.cost_model(self.runs(100.0, 280.0))
+        self.assertAlmostEqual(model["marginal_seconds_per_snapshot"], 12.0)
+        self.assertAlmostEqual(model["fixed_overhead_seconds"], 40.0)
+
+    def test_the_naive_quotient_is_reported_beside_the_model(self):
+        # 100 / 5 = 20 s and 280 / 20 = 14 s per snapshot including overhead,
+        # neither of which is the 12 s marginal cost. Both are reported
+        # because the difference between them is the overhead.
+        model = mmgbsa_cost.cost_model(self.runs(100.0, 280.0))
+        quotients = [
+            run["seconds_per_snapshot_including_overhead"]
+            for run in model["runs"]
+        ]
+        self.assertAlmostEqual(quotients[0], 20.0)
+        self.assertAlmostEqual(quotients[1], 14.0)
+
+    def test_two_points_do_not_establish_linearity(self):
+        model = mmgbsa_cost.cost_model(self.runs(100.0, 280.0))
+        self.assertFalse(model["linearity_checked"])
+
+    def test_three_distinct_counts_allow_linearity_to_be_assessed(self):
+        runs = self.runs(100.0, 280.0)
+        runs.append({
+            "label": "snapshots_10",
+            "actual_snapshots": 10,
+            "wall_clock_seconds": 160.0,
+            "failure": None,
+        })
+        model = mmgbsa_cost.cost_model(runs)
+        self.assertTrue(model["linearity_checked"])
+        # The third point lies exactly on the line 40 + 12 n, so the fit is
+        # unchanged: 40 + 12 * 10 = 160.
+        self.assertAlmostEqual(model["marginal_seconds_per_snapshot"], 12.0)
+        self.assertAlmostEqual(model["fixed_overhead_seconds"], 40.0)
+
+    def test_a_negative_overhead_is_reported_and_not_clipped(self):
+        # 5 snapshots in 50 s and 20 in 400 s implies an intercept of
+        # 50 - 5 * (350 / 15) = -66.67 s, which no fixed cost can be. It is
+        # reported as a warning rather than hidden, because it means the
+        # measurements do not support the model.
+        model = mmgbsa_cost.cost_model(self.runs(50.0, 400.0))
+        self.assertLess(model["fixed_overhead_seconds"], 0)
+        self.assertTrue(model["fixed_overhead_is_negative"])
+        self.assertIn("negative", model["warning"])
+
+    def test_a_single_run_cannot_separate_the_overhead(self):
+        model = mmgbsa_cost.cost_model(self.runs(100.0, 280.0)[:1])
+        self.assertIsNone(model["marginal_seconds_per_snapshot"])
+        self.assertIsNone(model["fixed_overhead_seconds"])
+        self.assertIn("Fewer than two", model["reason"])
+
+    def test_a_failed_run_is_excluded_from_the_fit(self):
+        # A failed run has a duration, but it is the duration of a failure.
+        runs = self.runs(100.0, 280.0)
+        runs[1]["failure"] = "MMPBSA.py exited 1"
+        model = mmgbsa_cost.cost_model(runs)
+        self.assertIsNone(model["marginal_seconds_per_snapshot"])
+        self.assertEqual(model["distinct_snapshot_counts"], [5])
+
+
+class ProjectionTests(unittest.TestCase):
+    """Extrapolating the fitted line, with its caveat attached."""
+
+    def test_a_projection_uses_the_fitted_line(self):
+        model = mmgbsa_cost.cost_model([
+            {"label": "a", "actual_snapshots": 5,
+             "wall_clock_seconds": 100.0, "failure": None},
+            {"label": "b", "actual_snapshots": 20,
+             "wall_clock_seconds": 280.0, "failure": None},
+        ])
+        # 40 + 12 * 100 = 1240 s.
+        projected = mmgbsa_cost.project_cost(model, [100])
+        self.assertAlmostEqual(
+            projected["projections"][0]["projected_seconds"], 1240.0
+        )
+        self.assertAlmostEqual(
+            projected["projections"][0]["projected_minutes"], 1240.0 / 60.0
+        )
+
+    def test_a_projection_beyond_the_measurements_is_marked_as_such(self):
+        model = mmgbsa_cost.cost_model([
+            {"label": "a", "actual_snapshots": 5,
+             "wall_clock_seconds": 100.0, "failure": None},
+            {"label": "b", "actual_snapshots": 20,
+             "wall_clock_seconds": 280.0, "failure": None},
+        ])
+        projected = mmgbsa_cost.project_cost(model, [20, 500])
+        self.assertFalse(
+            projected["projections"][0]["extrapolated_beyond_measurements"]
+        )
+        self.assertTrue(
+            projected["projections"][1]["extrapolated_beyond_measurements"]
+        )
+
+    def test_no_model_gives_no_projection(self):
+        projected = mmgbsa_cost.project_cost({}, [100])
+        self.assertIsNone(projected["projections"])
+
+
+class SummaryTests(unittest.TestCase):
+    """The human-readable summary states the limits beside the numbers."""
+
+    def result(self):
+        model = mmgbsa_cost.cost_model([
+            {"label": "snapshots_05", "actual_snapshots": 5,
+             "wall_clock_seconds": 100.0, "failure": None},
+            {"label": "snapshots_20", "actual_snapshots": 20,
+             "wall_clock_seconds": 280.0, "failure": None},
+        ])
+        return {
+            "git_revision": "abc123",
+            "software": {"mmpbsa_py": "MMPBSA.py v16.0", "cpptraj": "V6.4.4",
+                         "parmed": "4.2.2"},
+            "gb_model": mmgbsa_cost.gb_model_record(),
+            "trajectory": {
+                "frames_available": 20, "frames_processed": 20,
+                "atoms_after_strip": 7102,
+            },
+            "cpu_allocation": {"cpus_available": 32, "threads_requested": 1},
+            "stage_seconds": {"trajectory_processing": 4.5},
+            "runs": [
+                {"label": "snapshots_05", "actual_snapshots": 5,
+                 "wall_clock_seconds": 100.0},
+                {"label": "snapshots_20", "actual_snapshots": 20,
+                 "wall_clock_seconds": 280.0},
+            ],
+            "cost_model": model,
+            "failures": [],
+            "warnings": [],
+        }
+
+    def test_the_summary_reports_the_model_and_the_exclusions(self):
+        text = mmgbsa_cost.human_summary(self.result())
+        self.assertIn("12.00 s per snapshot", text)
+        self.assertIn("40.00 s per invocation", text)
+        self.assertIn("Entropy:             excluded", text)
+        self.assertIn("Decomposition:       excluded", text)
+
+    def test_the_summary_says_linearity_was_not_demonstrated(self):
+        text = mmgbsa_cost.human_summary(self.result())
+        self.assertIn("linearity was not demonstrated", text)
+
+    def test_the_summary_refuses_to_imply_a_binding_result(self):
+        text = mmgbsa_cost.human_summary(self.result())
+        self.assertIn("No interaction energy is parsed", text)
+        self.assertIn("Nothing in it is evidence of binding", text)
+
+    def test_a_run_that_timed_but_failed_is_marked_failed(self):
+        # The duration is real, but it is the duration of a calculation that
+        # did not do what was asked; a clean timing line would read as though
+        # it had.
+        result = self.result()
+        result["runs"][0] = {
+            "label": "snapshots_05", "actual_snapshots": 4,
+            "wall_clock_seconds": 90.0,
+            "failure": "processed 4 frames but 5 were requested",
+        }
+        text = mmgbsa_cost.human_summary(result)
+        self.assertIn("[FAILED: processed 4 frames but 5 were requested]", text)
+
+    def test_a_failed_run_is_shown_as_a_failure_not_as_a_duration(self):
+        result = self.result()
+        result["runs"][1] = {
+            "label": "snapshots_20", "actual_snapshots": None,
+            "wall_clock_seconds": 280.0, "failure": "MMPBSA.py exited 1",
+        }
+        text = mmgbsa_cost.human_summary(result)
+        self.assertIn("did not complete: MMPBSA.py exited 1", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
