@@ -227,17 +227,46 @@ memory:
   factor on those is never applied to anything. ParmEd writes `scee=1.0` and
   `scnb=1e10` on exactly such types.
 
-  So the requirement is checked where it bites: **every dihedral that computes
-  a 1–4 interaction must carry ff14SB's 1.2 and 2.0.** The others are counted
-  and reported *by the factors they carry*, so an anomalous value can be seen
-  to belong to a term that computes nothing. It is not a whitelist: the same
-  `scnb=1e10` on a dihedral that does compute a 1–4 pair fails, and a
-  regression test asserts it. The distinct raw values are still recorded, as
-  description; that record's verdict is not used as a gate.
+  So the requirement is checked where it bites, and the two factors are not
+  held to the same rule, because they are not in the same position:
+
+  - **SCEE is strict on every dihedral that computes a 1–4 pair.** It must be
+    ff14SB's 1.2. There is no equivalent of an absent interaction here: every
+    atom carries a charge, so every 1–4 pair has an electrostatic interaction.
+  - **SCNB must be ff14SB's 2.0 unless there is nothing to divide.** The
+    exemption requires two independent things to hold, and is refused if
+    either cannot be established: the *A* and *B* coefficients AMBER stores for
+    the pair's two atom types are **both exactly zero**, read through
+    `NONBONDED_PARM_INDEX` from the written file's own tables; **and** the
+    original OpenMM system gives the same pair a Lennard-Jones well depth of
+    zero. Where both hold, the van der Waals 1–4 energy is zero before the
+    division and any finite positive divisor leaves it zero.
+
+  **The divisor's value earns it nothing.** `1e10` is not accepted for being
+  `1e10`; an ordinary 5.0 is accepted on the same evidence, and `1e10` on a
+  pair with any nonzero coefficient fails. A divisor that is zero, negative,
+  infinite or not a number is refused outright — those are corrupt fields, not
+  large divisors, and a regression test covers each. Dihedrals that compute no
+  1–4 pair are still counted and reported *by the factors they carry*, so an
+  anomalous value can be seen to belong to a term that computes nothing.
+
+  **Pairs accepted under the exemption are counted and identified separately
+  from discrepancies**, by residue, atom name, both atom indices, the two
+  coefficients and the reference well depth, so the claim is auditable rather
+  than asserted. A subset topology numbers from zero, so its atoms are mapped
+  onto the reference by an offset, recorded alongside.
+
+  **It fails closed.** A missing coefficient table, an unreported type count, a
+  type index outside the table, a type pair with no table entry, a pair stored
+  in the old 10–12 hydrogen-bond tables, an atom with no type index, a pair
+  absent from the reference system's exceptions, and reference parameters not
+  supplied at all each **raise**. A pair whose coefficients cannot be
+  established is never treated as though they were zero.
 
   A scale factor is a divisor and an exception is the result, so what
   establishes that the realised 1–4 interactions are right is the exception
-  comparison above, not this one. Both are reported.
+  comparison above and the energy comparison below, not this one. All three
+  are reported.
 - **Single-point energy, as an independent check.** Every other comparison here
   reads parameters. This one reads what they produce: the potential energy of
   the unconstrained dry OpenMM system and of the system rebuilt from the
@@ -492,7 +521,7 @@ Run on the Mac, with Gemmi and NumPy and no MD environment — **105 tests**:
   box, and of an existing output directory, plus the serial-thread environment
   and the CPU allocation record.
 
-Requires the Epicac `murc-md` environment and skips without it — **79 tests**:
+Requires the Epicac `murc-md` environment and skips without it — **101 tests**:
 
 - `tests/test_amber_export.py`: chain contiguity; the constrained-hydrogen
   counts on hand-built systems, including that a constrained system carries
@@ -558,7 +587,7 @@ Then stage 3a, the topology export (CPU, minutes):
 
     python python/export_amber_topologies.py \
       --system-dir runs/md_benchmark_system_spec_0106_20261218_retry1 \
-      --out-dir    runs/mmgbsa_topologies_20261219 \
+      --out-dir    runs/mmgbsa_topologies_20261220_retry4 \
       --protein-chain A \
       --peptide-chain P \
       --igb 2 \
@@ -574,14 +603,14 @@ took, under `validation.single_point_energy.seconds`. Add
 rather than as a pass.
 
 Check `validated` in the printed summary before going on. If it is `false`,
-read `runs/mmgbsa_topologies_20261219/tleap_alternative.txt` and the
+read `runs/mmgbsa_topologies_20261220_retry4/tleap_alternative.txt` and the
 `validation` section of `topology_manifest.json`, and **stop**: the discrepancy
 is a decision for the project record, not something to work around.
 
 Then stage 3b, the timed runs (CPU, serial):
 
     python python/benchmark_mmgbsa_cost.py \
-      --topology-dir   runs/mmgbsa_topologies_20261219 \
+      --topology-dir   runs/mmgbsa_topologies_20261220_retry4 \
       --throughput-dir runs/md_throughput_spec_0106_20261218_opencl \
       --out-dir        runs/mmgbsa_cost_20261219 \
       --expected-throughput-result-sha256 \

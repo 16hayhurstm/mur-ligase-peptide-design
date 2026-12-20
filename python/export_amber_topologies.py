@@ -902,7 +902,82 @@ def periodic_box_record(
     }
 
 
-def dihedral_one_four_check(parm: AmberParm) -> Dict[str, object]:
+def lennard_jones_pair_coefficients(
+    parm: AmberParm, first_type: int, second_type: int
+) -> Tuple[float, float]:
+    """Return the A and B coefficients AMBER stores for a pair of atom types.
+
+    AMBER keeps the Lennard-Jones parameters as the coefficients of the r^-12
+    and r^-6 terms, indexed through `NONBONDED_PARM_INDEX` by the two atom
+    types. A type combination with no Lennard-Jones interaction carries A and B
+    of exactly zero, and no radius can be recovered from that; it is the
+    coefficients, not a radius, that say whether an interaction exists.
+
+    Every way this lookup can fail raises. A pair whose coefficients cannot be
+    established must not be treated as though they were zero.
+    """
+    for field in (
+        "LENNARD_JONES_ACOEF", "LENNARD_JONES_BCOEF", "NONBONDED_PARM_INDEX",
+    ):
+        if field not in parm.parm_data:
+            raise TopologyExportError(
+                f"The topology carries no {field}, so the Lennard-Jones "
+                "coefficients of a 1-4 pair cannot be established. The pair "
+                "is not assumed to have none."
+            )
+    pointers = getattr(parm, "pointers", None)
+    if isinstance(pointers, dict) and "NTYPES" in pointers:
+        type_count = int(pointers["NTYPES"])
+    elif len(parm.parm_data.get("POINTERS", [])) > 1:
+        type_count = int(parm.parm_data["POINTERS"][1])
+    else:
+        raise TopologyExportError(
+            "The topology does not report how many atom types it has, so the "
+            "Lennard-Jones coefficient table cannot be indexed."
+        )
+    for value in (first_type, second_type):
+        if not isinstance(value, int) or value < 1 or value > type_count:
+            raise TopologyExportError(
+                f"An atom carries the type index {value!r}, which is not a "
+                f"type of this topology (1 to {type_count}). The atom mapping "
+                "onto the coefficient table cannot be established."
+            )
+    flat_index = type_count * (first_type - 1) + (second_type - 1)
+    parm_index = parm.parm_data["NONBONDED_PARM_INDEX"]
+    if flat_index >= len(parm_index):
+        raise TopologyExportError(
+            f"Type pair ({first_type}, {second_type}) indexes position "
+            f"{flat_index} of a NONBONDED_PARM_INDEX of length "
+            f"{len(parm_index)}."
+        )
+    located = int(parm_index[flat_index])
+    if located < 0:
+        raise TopologyExportError(
+            f"Type pair ({first_type}, {second_type}) is stored as a 10-12 "
+            "hydrogen-bond pair, which ff14SB does not use and whose "
+            "coefficients are not in the Lennard-Jones tables."
+        )
+    if located == 0:
+        raise TopologyExportError(
+            f"Type pair ({first_type}, {second_type}) has no entry in the "
+            "Lennard-Jones tables."
+        )
+    a_coefficients = parm.parm_data["LENNARD_JONES_ACOEF"]
+    b_coefficients = parm.parm_data["LENNARD_JONES_BCOEF"]
+    if located > len(a_coefficients) or located > len(b_coefficients):
+        raise TopologyExportError(
+            f"Type pair ({first_type}, {second_type}) points at entry "
+            f"{located}, past the end of the coefficient tables "
+            f"({len(a_coefficients)} A, {len(b_coefficients)} B)."
+        )
+    return float(a_coefficients[located - 1]), float(b_coefficients[located - 1])
+
+
+def dihedral_one_four_check(
+    parm: AmberParm,
+    reference_exceptions: Optional[Dict[Tuple[int, int], Tuple[float, float, float]]] = None,
+    reference_offset: int = 0,
+) -> Dict[str, object]:
     """Classify every dihedral by whether it computes a 1-4 interaction.
 
     AMBER carries the 1-4 scale factors per dihedral type, and a prmtop written
@@ -935,11 +1010,20 @@ def dihedral_one_four_check(parm: AmberParm) -> Dict[str, object]:
             "The check cannot be made and must not be assumed to pass."
         )
 
+    def identify(atom) -> str:
+        residue = getattr(atom, "residue", None)
+        residue_name = getattr(residue, "name", "?")
+        residue_number = getattr(residue, "idx", None)
+        number = "?" if residue_number is None else residue_number + 1
+        return f"{residue_name}{number}:{getattr(atom, 'name', '?')}"
+
     buckets: Dict[str, Dict[str, object]] = {}
     active_total = 0
     inactive_total = 0
     offending = 0
     examples: List[Dict[str, object]] = []
+    equivalent = 0
+    equivalent_examples: List[Dict[str, object]] = []
     for dihedral in dihedrals:
         dihedral_type = getattr(dihedral, "type", None)
         if dihedral_type is None:
@@ -974,21 +1058,129 @@ def dihedral_one_four_check(parm: AmberParm) -> Dict[str, object]:
             "dihedrals": 0,
         })
         bucket["dihedrals"] = int(bucket["dihedrals"]) + 1
+        if not computes_one_four:
+            continue
 
-        if computes_one_four and (
-            abs(scee - FF14SB_SCEE) > SCALE_FACTOR_TOLERANCE
-            or abs(scnb - FF14SB_SCNB) > SCALE_FACTOR_TOLERANCE
-        ):
+        # Electrostatics: strict, always. A 1-4 pair that computes an
+        # interaction at all computes an electrostatic one, because every atom
+        # carries a charge; there is no equivalent of a zero coefficient here.
+        failures: List[str] = []
+        if abs(scee - FF14SB_SCEE) > SCALE_FACTOR_TOLERANCE:
+            failures.append(
+                f"scee is {scee:g}, not ff14SB's {FF14SB_SCEE:g}"
+            )
+
+        scnb_standard = abs(scnb - FF14SB_SCNB) <= SCALE_FACTOR_TOLERANCE
+        exemption: Optional[Dict[str, object]] = None
+        if not scnb_standard:
+            # The van der Waals divisor is exempt only where there is nothing
+            # to divide. That is read from the coefficients AMBER actually
+            # stores for this pair of atom types, and confirmed against the
+            # original system's own parameters for the same pair. The value of
+            # the divisor is never what earns the exemption.
+            first = getattr(dihedral, "atom1", None)
+            last = getattr(dihedral, "atom4", None)
+            if first is None or last is None:
+                raise TopologyExportError(
+                    "A dihedral with a nonstandard van der Waals scale factor "
+                    "does not name its end atoms, so the 1-4 pair it applies "
+                    "to cannot be established."
+                )
+            if not math.isfinite(scnb) or scnb <= 0.0:
+                failures.append(
+                    f"scnb is {scnb!r}, which is not a finite positive divisor"
+                )
+            else:
+                first_type = getattr(first, "nb_idx", None)
+                last_type = getattr(last, "nb_idx", None)
+                if first_type is None or last_type is None:
+                    raise TopologyExportError(
+                        f"The 1-4 pair {identify(first)}-{identify(last)} "
+                        "carries no atom type index, so its Lennard-Jones "
+                        "coefficients cannot be established."
+                    )
+                a_coefficient, b_coefficient = lennard_jones_pair_coefficients(
+                    parm, int(first_type), int(last_type)
+                )
+                if a_coefficient != 0.0 or b_coefficient != 0.0:
+                    failures.append(
+                        f"scnb is {scnb:g}, not ff14SB's {FF14SB_SCNB:g}, and "
+                        f"the pair has a Lennard-Jones interaction "
+                        f"(A={a_coefficient!r}, B={b_coefficient!r})"
+                    )
+                else:
+                    # Confirm it against the original system, not only against
+                    # the file written from it.
+                    if reference_exceptions is None:
+                        raise TopologyExportError(
+                            f"The 1-4 pair {identify(first)}-{identify(last)} "
+                            f"carries scnb={scnb:g} with zero Lennard-Jones "
+                            "coefficients, but no reference parameters were "
+                            "supplied to confirm that the original system also "
+                            "has no Lennard-Jones interaction for it. The "
+                            "exemption is refused rather than assumed."
+                        )
+                    first_index = getattr(first, "idx", None)
+                    last_index = getattr(last, "idx", None)
+                    if first_index is None or last_index is None:
+                        raise TopologyExportError(
+                            "A dihedral's end atoms carry no index, so they "
+                            "cannot be mapped onto the reference system."
+                        )
+                    pair = tuple(sorted((
+                        int(first_index) + reference_offset,
+                        int(last_index) + reference_offset,
+                    )))
+                    if pair not in reference_exceptions:
+                        raise TopologyExportError(
+                            f"The 1-4 pair {identify(first)}-{identify(last)} "
+                            f"maps onto reference atoms {pair}, which carry no "
+                            "nonbonded exception in the original system. The "
+                            "reference interaction cannot be established, so "
+                            "the exemption is refused."
+                        )
+                    reference_epsilon = reference_exceptions[pair][2]
+                    if abs(reference_epsilon) > ZERO_EPSILON_KJ_PER_MOL:
+                        failures.append(
+                            f"scnb is {scnb:g} and the pair's coefficients are "
+                            "zero, but the original system gives it a "
+                            f"Lennard-Jones well depth of "
+                            f"{reference_epsilon!r} kJ/mol"
+                        )
+                    else:
+                        exemption = {
+                            "atoms": [identify(first), identify(last)],
+                            "atom_indices": [
+                                int(first_index), int(last_index)
+                            ],
+                            "reference_atom_indices": list(pair),
+                            "scee": scee,
+                            "scnb": scnb,
+                            "lennard_jones_a": a_coefficient,
+                            "lennard_jones_b": b_coefficient,
+                            "reference_epsilon_kj_per_mol": reference_epsilon,
+                        }
+
+        if failures:
             offending += 1
             if len(examples) < 10:
                 examples.append({
                     "scee": scee,
                     "scnb": scnb,
                     "atoms": [
+                        identify(getattr(dihedral, name))
+                        for name in ("atom1", "atom2", "atom3", "atom4")
+                    ],
+                    "atom_indices": [
                         getattr(getattr(dihedral, name, None), "idx", None)
                         for name in ("atom1", "atom2", "atom3", "atom4")
                     ],
+                    "reasons": failures,
                 })
+        elif exemption is not None:
+            equivalent += 1
+            if len(equivalent_examples) < 10:
+                equivalent_examples.append(exemption)
 
     return {
         "dihedrals_total": len(dihedrals),
@@ -998,19 +1190,37 @@ def dihedral_one_four_check(parm: AmberParm) -> Dict[str, object]:
         "examples_shown": len(examples),
         "examples_truncated": offending > len(examples),
         "first_offending_dihedrals": examples,
+        "zero_lennard_jones_one_fours_accepted": equivalent,
+        "zero_lennard_jones_examples_shown": len(equivalent_examples),
+        "zero_lennard_jones_examples_truncated": (
+            equivalent > len(equivalent_examples)
+        ),
+        "first_zero_lennard_jones_one_fours": equivalent_examples,
+        "reference_parameters_supplied": reference_exceptions is not None,
+        "reference_atom_offset": reference_offset,
         "by_scale_factor": buckets,
         "expected_scee": FF14SB_SCEE,
         "expected_scnb": FF14SB_SCNB,
         "agree": offending == 0,
         "policy": (
             "Every dihedral that computes a 1-4 interaction must carry "
-            "ff14SB's scee=1.2 and scnb=2.0. Dihedrals that compute no 1-4 "
-            "pair -- impropers, and the later terms of a multi-term or "
-            "ring-closing dihedral, which AMBER marks with ignored end atoms "
-            "-- may carry any factor, because it is never applied; they are "
-            "counted by the factors they carry rather than accepted by value. "
+            "ff14SB's scee=1.2. Its scnb must be ff14SB's 2.0 unless the pair "
+            "has no van der Waals interaction to divide: the A and B "
+            "coefficients AMBER stores for the pair's atom types are both "
+            "exactly zero, and the original OpenMM system gives the same pair "
+            "a Lennard-Jones well depth of zero. Where both hold, any finite "
+            "positive divisor leaves zero as zero, and the divisor's value is "
+            "irrelevant; no value is accepted for being a particular number, "
+            "and a nonstandard scnb on a pair with any nonzero coefficient "
+            "fails. Dihedrals that compute no 1-4 pair -- impropers, and the "
+            "later terms of a multi-term or ring-closing dihedral -- may carry "
+            "any factor, because it is never applied. Coefficients, atom "
+            "mappings and reference parameters that cannot be established "
+            "raise rather than pass. Pairs accepted under the exemption are "
+            "counted and identified separately from genuine discrepancies. "
             "The realised 1-4 parameters are checked separately, and more "
-            "directly, by compare_exceptions."
+            "directly, by compare_exceptions and by the single-point energy "
+            "comparison."
         ),
     }
 
@@ -1175,6 +1385,8 @@ def write_parm(
     path: Path,
     radius_set: str,
     expected_box: Optional[Dict[str, object]] = None,
+    reference_exceptions: Optional[Dict] = None,
+    reference_offset: int = 0,
 ) -> Dict[str, object]:
     """Write one prmtop with explicit GB radii and record what was written.
 
@@ -1256,7 +1468,9 @@ def write_parm(
         "radius_set_recorded": written_set,
         "minimum_radius_angstrom": min(radii),
         "maximum_radius_angstrom": max(radii),
-        "one_four_interactions": dihedral_one_four_check(reloaded),
+        "one_four_interactions": dihedral_one_four_check(
+            reloaded, reference_exceptions, reference_offset
+        ),
         "scale_factor_values": scale_factor_check(reloaded),
         "periodic_box": box_check,
     }
@@ -1498,19 +1712,38 @@ def export(args: argparse.Namespace) -> Dict[str, object]:
             "partitioned into two independent molecules."
         )
 
+    # Reference parameters for the 1-4 exemption: the nonbonded exceptions of
+    # the systems the topologies were derived from, before any round trip. A
+    # dihedral may only be exempted from the van der Waals scale factor if the
+    # original system agrees that its 1-4 pair has no Lennard-Jones
+    # interaction, so the originals are what the check is given. The two
+    # Systems are named locals and outlive the forces taken out of them; see
+    # `nonbonded_force`.
+    solvated_reference_exceptions = exception_map(
+        nonbonded_force(solvated_system)
+    )
+    dry_reference_exceptions = exception_map(nonbonded_force(dry_system))
+
     written = {
         "complex_solvated": write_parm(
             solvated_structure, out_dir / "complex_solvated.prmtop",
             args.radius_set, expected_box=authoritative_box,
+            reference_exceptions=solvated_reference_exceptions,
         ),
         "complex_dry": write_parm(
-            dry_structure, out_dir / "complex_dry.prmtop", args.radius_set
+            dry_structure, out_dir / "complex_dry.prmtop", args.radius_set,
+            reference_exceptions=dry_reference_exceptions,
         ),
         "receptor_dry": write_parm(
-            receptor_structure, out_dir / "receptor_dry.prmtop", args.radius_set
+            receptor_structure, out_dir / "receptor_dry.prmtop",
+            args.radius_set,
+            reference_exceptions=dry_reference_exceptions,
+            reference_offset=0,
         ),
         "peptide_dry": write_parm(
-            peptide_structure, out_dir / "peptide_dry.prmtop", args.radius_set
+            peptide_structure, out_dir / "peptide_dry.prmtop", args.radius_set,
+            reference_exceptions=dry_reference_exceptions,
+            reference_offset=len(receptor_indices),
         ),
     }
     inpcrd_path = out_dir / "complex_dry.inpcrd"

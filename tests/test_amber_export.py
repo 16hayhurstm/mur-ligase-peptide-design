@@ -1109,37 +1109,84 @@ class DihedralTypeStub:
         self.scnb = scnb
 
 
-class AtomStub:
-    def __init__(self, idx):
+class ResidueStub:
+    def __init__(self, name, idx):
+        self.name = name
         self.idx = idx
 
 
-class DihedralStub:
-    """A dihedral, with the two flags that decide whether it computes a 1-4."""
+class AtomStub:
+    """An atom, with the index and type index the 1-4 check reads.
 
-    def __init__(self, scee, scnb, ignore_end=False, improper=False, first=0):
+    `nb_idx` is AMBER's one-based atom type index, which is how the
+    Lennard-Jones coefficient tables are addressed.
+    """
+
+    def __init__(self, idx, nb_idx=1, name="CA", residue="ALA"):
+        self.idx = idx
+        self.nb_idx = nb_idx
+        self.name = name
+        self.residue = ResidueStub(residue, idx // 4)
+
+
+class DihedralStub:
+    """A dihedral, with the flags that decide whether it computes a 1-4 pair."""
+
+    def __init__(
+        self, scee, scnb, ignore_end=False, improper=False, first=0,
+        end_types=(1, 1),
+    ):
         self.type = DihedralTypeStub(scee, scnb)
         self.ignore_end = ignore_end
         self.improper = improper
-        self.atom1 = AtomStub(first)
+        self.atom1 = AtomStub(first, end_types[0], name="OG")
         self.atom2 = AtomStub(first + 1)
         self.atom3 = AtomStub(first + 2)
-        self.atom4 = AtomStub(first + 3)
+        self.atom4 = AtomStub(first + 3, end_types[1], name="HG")
+
+
+# Two atom types: 1 has no Lennard-Jones interaction, 2 has one. Under
+# Lorentz-Berthelot a pair involving type 1 has zero well depth, so only the
+# (2, 2) combination carries nonzero coefficients. NONBONDED_PARM_INDEX is
+# addressed as NTYPES*(i-1) + (j-1) and holds one-based positions into the
+# coefficient tables.
+ZERO_LJ_TYPE = 1
+INTERACTING_TYPE = 2
+TWO_TYPE_PARM_DATA = {
+    "POINTERS": [0, 2],
+    "NONBONDED_PARM_INDEX": [1, 2, 2, 3],
+    "LENNARD_JONES_ACOEF": [0.0, 0.0, 581935.56],
+    "LENNARD_JONES_BCOEF": [0.0, 0.0, 699.17],
+}
 
 
 class DihedralParmStub:
-    def __init__(self, dihedrals):
+    """A topology exposing only what the 1-4 check reads."""
+
+    def __init__(self, dihedrals, parm_data=None):
         self.dihedrals = list(dihedrals)
+        self.parm_data = (
+            dict(TWO_TYPE_PARM_DATA) if parm_data is None else parm_data
+        )
+
+
+def zero_lennard_jones_reference(*pairs):
+    """Reference exceptions giving each pair a well depth of exactly zero."""
+    return {
+        tuple(sorted(pair)): (0.004, 0.5, 0.0) for pair in pairs
+    }
 
 
 @unittest.skipUnless(MD_ENVIRONMENT, SKIP_REASON)
 class DihedralOneFourTests(unittest.TestCase):
-    """Which dihedrals the anomalous scale factors belong to.
+    """Which dihedrals the anomalous scale factors belong to, and why.
 
-    ParmEd writes `scee=1.0` and `scnb=1e10` on dihedral types whose 1-4 pair
-    is accounted for elsewhere. The requirement is checked where it applies:
-    every dihedral that *computes* a 1-4 interaction must carry ff14SB's
-    factors. A value is never accepted because it is one of those two numbers.
+    ParmEd writes `scnb=1e10` on dihedral types whose 1-4 pair has no van der
+    Waals interaction to divide. The divisor is exempt only where there is
+    nothing to divide: AMBER's stored A and B coefficients for the pair's atom
+    types are both exactly zero *and* the original OpenMM system gives the same
+    pair a well depth of zero. No value is accepted for being a particular
+    number, and the electrostatic factor stays strict throughout.
     """
 
     def test_ff14sb_factors_on_every_active_dihedral_agree(self):
@@ -1150,10 +1197,12 @@ class DihedralOneFourTests(unittest.TestCase):
         self.assertTrue(check["agree"])
         self.assertEqual(check["dihedrals_computing_a_one_four"], 2)
         self.assertEqual(check["dihedrals_computing_no_one_four"], 0)
+        self.assertEqual(check["zero_lennard_jones_one_fours_accepted"], 0)
 
     def test_an_anomalous_factor_on_an_ignored_end_dihedral_agrees(self):
         # The second term of a multi-term dihedral: AMBER marks its end atoms
-        # ignored, so the factor is never applied to a 1-4 pair.
+        # ignored, so the factor is never applied to a 1-4 pair and no
+        # coefficient lookup is needed.
         check = export.dihedral_one_four_check(DihedralParmStub([
             DihedralStub(1.2, 2.0),
             DihedralStub(1.0, 1.0e10, ignore_end=True, first=4),
@@ -1161,6 +1210,7 @@ class DihedralOneFourTests(unittest.TestCase):
         self.assertTrue(check["agree"])
         self.assertEqual(check["dihedrals_computing_a_one_four"], 1)
         self.assertEqual(check["dihedrals_computing_no_one_four"], 1)
+        self.assertEqual(check["zero_lennard_jones_one_fours_accepted"], 0)
 
     def test_an_anomalous_factor_on_an_improper_agrees(self):
         check = export.dihedral_one_four_check(DihedralParmStub([
@@ -1169,32 +1219,268 @@ class DihedralOneFourTests(unittest.TestCase):
         ]))
         self.assertTrue(check["agree"])
 
-    def test_the_same_factor_on_an_active_dihedral_fails(self):
-        # The identical values, on a dihedral that does compute a 1-4 pair.
-        # This is what stops the check from being a whitelist of numbers.
-        check = export.dihedral_one_four_check(DihedralParmStub([
-            DihedralStub(1.2, 2.0),
-            DihedralStub(1.0, 1.0e10, first=4),
-        ]))
+    # -- the exemption, where it applies ---------------------------------
+
+    def test_a_zero_coefficient_pair_accepts_a_nonstandard_divisor(self):
+        check = export.dihedral_one_four_check(
+            DihedralParmStub([
+                DihedralStub(1.2, 1.0e10, end_types=(ZERO_LJ_TYPE, 1)),
+            ]),
+            zero_lennard_jones_reference((0, 3)),
+        )
+        self.assertTrue(check["agree"])
+        self.assertEqual(check["zero_lennard_jones_one_fours_accepted"], 1)
+        accepted = check["first_zero_lennard_jones_one_fours"][0]
+        self.assertEqual(accepted["lennard_jones_a"], 0.0)
+        self.assertEqual(accepted["lennard_jones_b"], 0.0)
+        self.assertEqual(accepted["reference_epsilon_kj_per_mol"], 0.0)
+        self.assertEqual(accepted["atom_indices"], [0, 3])
+
+    def test_the_exemption_does_not_depend_on_the_divisors_value(self):
+        # Any finite positive divisor leaves zero as zero. 1e10 earns nothing
+        # by being 1e10; an ordinary 5.0 is accepted on the same evidence.
+        check = export.dihedral_one_four_check(
+            DihedralParmStub([DihedralStub(1.2, 5.0)]),
+            zero_lennard_jones_reference((0, 3)),
+        )
+        self.assertTrue(check["agree"])
+        self.assertEqual(check["zero_lennard_jones_one_fours_accepted"], 1)
+
+    def test_accepted_pairs_are_counted_apart_from_discrepancies(self):
+        check = export.dihedral_one_four_check(
+            DihedralParmStub([
+                DihedralStub(1.2, 1.0e10),
+                DihedralStub(1.2, 2.0, first=4),
+                DihedralStub(
+                    1.2, 1.0e10, first=8,
+                    end_types=(INTERACTING_TYPE, INTERACTING_TYPE),
+                ),
+            ]),
+            zero_lennard_jones_reference((0, 3), (8, 11)),
+        )
         self.assertFalse(check["agree"])
+        self.assertEqual(check["zero_lennard_jones_one_fours_accepted"], 1)
         self.assertEqual(
             check["dihedrals_computing_a_one_four_with_other_factors"], 1
         )
+
+    def test_the_reference_offset_maps_a_subsets_atoms(self):
+        # The peptide's prmtop numbers from zero; its reference parameters are
+        # the complex's, where the same atoms sit at an offset.
+        check = export.dihedral_one_four_check(
+            DihedralParmStub([DihedralStub(1.2, 1.0e10)]),
+            zero_lennard_jones_reference((7087, 7090)),
+            reference_offset=7087,
+        )
+        self.assertTrue(check["agree"])
         self.assertEqual(
-            check["first_offending_dihedrals"][0]["atoms"], [4, 5, 6, 7]
+            check["first_zero_lennard_jones_one_fours"][0][
+                "reference_atom_indices"
+            ],
+            [7087, 7090],
         )
 
-    def test_a_wrong_electrostatic_factor_alone_fails(self):
-        check = export.dihedral_one_four_check(DihedralParmStub([
-            DihedralStub(1.0, 2.0),
-        ]))
+    # -- the exemption, where it does not apply ---------------------------
+
+    def test_a_nonzero_a_coefficient_fails(self):
+        check = export.dihedral_one_four_check(
+            DihedralParmStub([
+                DihedralStub(
+                    1.2, 1.0e10,
+                    end_types=(INTERACTING_TYPE, INTERACTING_TYPE),
+                ),
+            ]),
+            zero_lennard_jones_reference((0, 3)),
+        )
+        self.assertFalse(check["agree"])
+        self.assertIn(
+            "Lennard-Jones interaction",
+            check["first_offending_dihedrals"][0]["reasons"][0],
+        )
+
+    def test_a_nonzero_b_coefficient_alone_fails(self):
+        # B alone is an attractive term with no repulsion: unphysical, but the
+        # point is that the test is on both coefficients, not their sum.
+        parm_data = dict(TWO_TYPE_PARM_DATA)
+        parm_data["LENNARD_JONES_ACOEF"] = [0.0, 0.0, 0.0]
+        parm_data["LENNARD_JONES_BCOEF"] = [0.0, 0.0, 699.17]
+        check = export.dihedral_one_four_check(
+            DihedralParmStub(
+                [DihedralStub(
+                    1.2, 1.0e10,
+                    end_types=(INTERACTING_TYPE, INTERACTING_TYPE),
+                )],
+                parm_data,
+            ),
+            zero_lennard_jones_reference((0, 3)),
+        )
         self.assertFalse(check["agree"])
 
-    def test_a_wrong_van_der_waals_factor_alone_fails(self):
-        check = export.dihedral_one_four_check(DihedralParmStub([
-            DihedralStub(1.2, 1.0),
-        ]))
+    def test_zero_coefficients_but_a_nonzero_reference_well_depth_fails(self):
+        # The file says there is no interaction and the original system says
+        # there is. That is a conversion that lost a parameter, not a
+        # representation difference.
+        check = export.dihedral_one_four_check(
+            DihedralParmStub([DihedralStub(1.2, 1.0e10)]),
+            {(0, 3): (0.004, 0.3, 0.25)},
+        )
         self.assertFalse(check["agree"])
+        self.assertIn(
+            "well depth",
+            check["first_offending_dihedrals"][0]["reasons"][0],
+        )
+
+    def test_a_wrong_electrostatic_factor_fails_on_a_standard_dihedral(self):
+        check = export.dihedral_one_four_check(
+            DihedralParmStub([DihedralStub(1.0, 2.0)])
+        )
+        self.assertFalse(check["agree"])
+
+    def test_a_wrong_electrostatic_factor_fails_even_when_scnb_is_exempt(self):
+        # The exemption covers the van der Waals divisor and nothing else:
+        # every 1-4 pair has an electrostatic interaction, because every atom
+        # carries a charge.
+        check = export.dihedral_one_four_check(
+            DihedralParmStub([DihedralStub(1.0, 1.0e10)]),
+            zero_lennard_jones_reference((0, 3)),
+        )
+        self.assertFalse(check["agree"])
+        self.assertEqual(check["zero_lennard_jones_one_fours_accepted"], 0)
+        self.assertIn(
+            "scee", check["first_offending_dihedrals"][0]["reasons"][0]
+        )
+
+    def test_a_wrong_van_der_waals_factor_on_an_interacting_pair_fails(self):
+        check = export.dihedral_one_four_check(
+            DihedralParmStub([
+                DihedralStub(
+                    1.2, 1.0,
+                    end_types=(INTERACTING_TYPE, INTERACTING_TYPE),
+                ),
+            ]),
+            zero_lennard_jones_reference((0, 3)),
+        )
+        self.assertFalse(check["agree"])
+
+    def test_a_divisor_of_zero_is_refused(self):
+        check = export.dihedral_one_four_check(
+            DihedralParmStub([DihedralStub(1.2, 0.0)]),
+            zero_lennard_jones_reference((0, 3)),
+        )
+        self.assertFalse(check["agree"])
+        self.assertIn(
+            "finite positive divisor",
+            check["first_offending_dihedrals"][0]["reasons"][0],
+        )
+
+    def test_a_negative_divisor_is_refused(self):
+        check = export.dihedral_one_four_check(
+            DihedralParmStub([DihedralStub(1.2, -2.0)]),
+            zero_lennard_jones_reference((0, 3)),
+        )
+        self.assertFalse(check["agree"])
+
+    def test_an_infinite_divisor_is_refused(self):
+        # 1e10 is finite. Actual infinity is a corrupt field, not a large
+        # divisor, and is not accepted on the strength of resembling one.
+        check = export.dihedral_one_four_check(
+            DihedralParmStub([DihedralStub(1.2, float("inf"))]),
+            zero_lennard_jones_reference((0, 3)),
+        )
+        self.assertFalse(check["agree"])
+
+    def test_a_not_a_number_divisor_is_refused(self):
+        check = export.dihedral_one_four_check(
+            DihedralParmStub([DihedralStub(1.2, float("nan"))]),
+            zero_lennard_jones_reference((0, 3)),
+        )
+        self.assertFalse(check["agree"])
+
+    # -- failing closed ---------------------------------------------------
+
+    def test_an_exemption_without_reference_parameters_is_refused(self):
+        with self.assertRaises(export.TopologyExportError) as raised:
+            export.dihedral_one_four_check(
+                DihedralParmStub([DihedralStub(1.2, 1.0e10)])
+            )
+        self.assertIn("no reference parameters", str(raised.exception))
+
+    def test_a_pair_absent_from_the_reference_is_refused(self):
+        with self.assertRaises(export.TopologyExportError) as raised:
+            export.dihedral_one_four_check(
+                DihedralParmStub([DihedralStub(1.2, 1.0e10)]),
+                zero_lennard_jones_reference((5, 9)),
+            )
+        self.assertIn("no nonbonded exception", str(raised.exception))
+
+    def test_a_missing_coefficient_table_is_refused(self):
+        parm_data = dict(TWO_TYPE_PARM_DATA)
+        del parm_data["LENNARD_JONES_ACOEF"]
+        with self.assertRaises(export.TopologyExportError):
+            export.dihedral_one_four_check(
+                DihedralParmStub([DihedralStub(1.2, 1.0e10)], parm_data),
+                zero_lennard_jones_reference((0, 3)),
+            )
+
+    def test_a_missing_type_count_is_refused(self):
+        parm_data = dict(TWO_TYPE_PARM_DATA)
+        parm_data["POINTERS"] = [0]
+        with self.assertRaises(export.TopologyExportError):
+            export.dihedral_one_four_check(
+                DihedralParmStub([DihedralStub(1.2, 1.0e10)], parm_data),
+                zero_lennard_jones_reference((0, 3)),
+            )
+
+    def test_a_type_index_outside_the_table_is_refused(self):
+        with self.assertRaises(export.TopologyExportError) as raised:
+            export.dihedral_one_four_check(
+                DihedralParmStub([DihedralStub(1.2, 1.0e10, end_types=(7, 1))]),
+                zero_lennard_jones_reference((0, 3)),
+            )
+        self.assertIn("not a type of this topology", str(raised.exception))
+
+    def test_a_type_pair_with_no_table_entry_is_refused(self):
+        parm_data = dict(TWO_TYPE_PARM_DATA)
+        parm_data["NONBONDED_PARM_INDEX"] = [0, 2, 2, 3]
+        with self.assertRaises(export.TopologyExportError) as raised:
+            export.dihedral_one_four_check(
+                DihedralParmStub([DihedralStub(1.2, 1.0e10)], parm_data),
+                zero_lennard_jones_reference((0, 3)),
+            )
+        self.assertIn("no entry", str(raised.exception))
+
+    def test_a_ten_twelve_hydrogen_bond_pair_is_refused(self):
+        # A negative index means the old 10-12 tables, which ff14SB does not
+        # use and whose coefficients are not where this lookup reads.
+        parm_data = dict(TWO_TYPE_PARM_DATA)
+        parm_data["NONBONDED_PARM_INDEX"] = [-1, 2, 2, 3]
+        with self.assertRaises(export.TopologyExportError) as raised:
+            export.dihedral_one_four_check(
+                DihedralParmStub([DihedralStub(1.2, 1.0e10)], parm_data),
+                zero_lennard_jones_reference((0, 3)),
+            )
+        self.assertIn("10-12", str(raised.exception))
+
+    def test_an_atom_with_no_type_index_is_refused(self):
+        dihedral = DihedralStub(1.2, 1.0e10)
+        dihedral.atom1.nb_idx = None
+        with self.assertRaises(export.TopologyExportError):
+            export.dihedral_one_four_check(
+                DihedralParmStub([dihedral]),
+                zero_lennard_jones_reference((0, 3)),
+            )
+
+    def test_a_topology_with_no_dihedrals_is_refused(self):
+        with self.assertRaises(export.TopologyExportError):
+            export.dihedral_one_four_check(DihedralParmStub([]))
+
+    def test_a_dihedral_with_no_type_is_refused(self):
+        dihedral = DihedralStub(1.2, 2.0)
+        dihedral.type = None
+        with self.assertRaises(export.TopologyExportError):
+            export.dihedral_one_four_check(DihedralParmStub([dihedral]))
+
+    # -- reporting --------------------------------------------------------
 
     def test_the_factors_are_reported_by_the_dihedrals_carrying_them(self):
         check = export.dihedral_one_four_check(DihedralParmStub([
@@ -1213,7 +1499,7 @@ class DihedralOneFourTests(unittest.TestCase):
 
     def test_the_offending_count_is_a_full_count(self):
         check = export.dihedral_one_four_check(DihedralParmStub([
-            DihedralStub(1.0, 1.0, first=index * 4) for index in range(25)
+            DihedralStub(1.0, 2.0, first=index * 4) for index in range(25)
         ]))
         self.assertEqual(
             check["dihedrals_computing_a_one_four_with_other_factors"], 25
@@ -1221,17 +1507,36 @@ class DihedralOneFourTests(unittest.TestCase):
         self.assertEqual(check["examples_shown"], 10)
         self.assertTrue(check["examples_truncated"])
 
-    def test_a_topology_with_no_dihedrals_is_refused(self):
-        # Nothing to attribute the factors to, so the check cannot be made.
-        # Reporting agreement here would be the misleading answer.
-        with self.assertRaises(export.TopologyExportError):
-            export.dihedral_one_four_check(DihedralParmStub([]))
+    def test_the_accepted_count_is_a_full_count(self):
+        dihedrals = [
+            DihedralStub(1.2, 1.0e10, first=index * 4) for index in range(25)
+        ]
+        reference = zero_lennard_jones_reference(
+            *[(index * 4, index * 4 + 3) for index in range(25)]
+        )
+        check = export.dihedral_one_four_check(
+            DihedralParmStub(dihedrals), reference
+        )
+        self.assertTrue(check["agree"])
+        self.assertEqual(check["zero_lennard_jones_one_fours_accepted"], 25)
+        self.assertEqual(check["zero_lennard_jones_examples_shown"], 10)
+        self.assertTrue(check["zero_lennard_jones_examples_truncated"])
 
-    def test_a_dihedral_with_no_type_is_refused(self):
-        dihedral = DihedralStub(1.2, 2.0)
-        dihedral.type = None
-        with self.assertRaises(export.TopologyExportError):
-            export.dihedral_one_four_check(DihedralParmStub([dihedral]))
+    def test_an_accepted_pair_is_identified_by_name(self):
+        check = export.dihedral_one_four_check(
+            DihedralParmStub([DihedralStub(1.2, 1.0e10)]),
+            zero_lennard_jones_reference((0, 3)),
+        )
+        self.assertEqual(
+            check["first_zero_lennard_jones_one_fours"][0]["atoms"],
+            ["ALA1:OG", "ALA1:HG"],
+        )
+
+    def test_whether_reference_parameters_were_supplied_is_recorded(self):
+        check = export.dihedral_one_four_check(
+            DihedralParmStub([DihedralStub(1.2, 2.0)])
+        )
+        self.assertFalse(check["reference_parameters_supplied"])
 
 
 @unittest.skipUnless(MD_ENVIRONMENT, SKIP_REASON)
