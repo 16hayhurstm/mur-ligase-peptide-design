@@ -88,6 +88,35 @@ class MmgbsaBenchmarkError(RuntimeError):
     """The MM/GBSA cost benchmark could not be run."""
 
 
+def absolute(path) -> Path:
+    """Resolve a path to an absolute one, without requiring it to exist yet.
+
+    Every path this script hands to a subprocess, or writes into a cpptraj
+    script, goes through here. `subprocess.run(cwd=...)` changes the child's
+    working directory, so a relative path built from a relative command-line
+    argument is resolved by the child against a directory that is not the one
+    it was built from. The parent sees the file and the child does not.
+
+    Resolution happens in the parent, which is still in the directory the
+    relative path was written relative to, so nothing about either machine's
+    layout is assumed.
+    """
+    return Path(path).expanduser().resolve()
+
+
+def resolve_arguments(args: argparse.Namespace) -> argparse.Namespace:
+    """Make every directory argument absolute, at the command-line boundary.
+
+    Called once, before anything reads a path off `args`. `--out-dir` need not
+    exist: resolution is lexical where the path does not exist yet.
+    """
+    for name in ("topology_dir", "throughput_dir", "out_dir"):
+        value = getattr(args, name, None)
+        if value is not None:
+            setattr(args, name, absolute(value))
+    return args
+
+
 def load_topologies(topology_dir: Path) -> Dict[str, object]:
     """Load the exported topologies, refusing a set that failed validation.
 
@@ -305,12 +334,17 @@ def process_trajectory(
     """
     cpptraj = required_executable("cpptraj")
     masks = topologies["manifest"]["partition"]["masks"]
+    out_dir = absolute(out_dir)
     processed = out_dir / f"complex_dry_imaged.{args.processed_trajectory_format}"
     frame_pdb = out_dir / "processed_frame_1.pdb"
     script_path = out_dir / "process_trajectory.cpptraj"
+    # cpptraj runs with its working directory set to out_dir, so every path it
+    # reads -- its own script, the topology, the trajectory, and the two
+    # outputs -- is made absolute here, in the directory those paths were
+    # built relative to.
     script = mmgbsa_cost.cpptraj_script_text(
-        solvated_topology=str(topologies["paths"]["complex_solvated"]),
-        input_trajectory=str(trajectory["trajectory_path"]),
+        solvated_topology=str(absolute(topologies["paths"]["complex_solvated"])),
+        input_trajectory=str(absolute(trajectory["trajectory_path"])),
         output_trajectory=str(processed),
         output_format=args.processed_trajectory_format,
         reference_pdb=str(frame_pdb),
@@ -515,6 +549,7 @@ def run_one_mmgbsa(
     time the second one reading the first one's leavings.
     """
     mmpbsa = required_executable("MMPBSA.py")
+    out_dir = absolute(out_dir)
     run_dir = out_dir / label
     if run_dir.exists():
         raise MmgbsaBenchmarkError(f"Refusing to reuse {run_dir}.")
@@ -531,10 +566,10 @@ def run_one_mmgbsa(
         "-i", str(input_path),
         "-o", str(results_path),
         "-eo", str(per_frame_path),
-        "-cp", str(topologies["paths"]["complex_dry"]),
-        "-rp", str(topologies["paths"]["receptor_dry"]),
-        "-lp", str(topologies["paths"]["peptide_dry"]),
-        "-y", str(processed_trajectory),
+        "-cp", str(absolute(topologies["paths"]["complex_dry"])),
+        "-rp", str(absolute(topologies["paths"]["receptor_dry"])),
+        "-lp", str(absolute(topologies["paths"]["peptide_dry"])),
+        "-y", str(absolute(processed_trajectory)),
     ]
 
     started = time.perf_counter()
@@ -626,6 +661,11 @@ def run_one_mmgbsa(
 def run_benchmark(args: argparse.Namespace) -> Dict[str, object]:
     """Run the whole cost benchmark and return the result record."""
     started = time.perf_counter()
+    # The path boundary. Every path below is built from these three
+    # directories, and two subprocesses run with a working directory of their
+    # own, so they are made absolute before anything reads them. Idempotent, so
+    # calling main() -- which resolves at the command line -- costs nothing.
+    args = resolve_arguments(args)
     out_dir: Path = args.out_dir
     if out_dir.exists():
         raise MmgbsaBenchmarkError(
@@ -838,7 +878,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    args = build_parser().parse_args(argv)
+    args = resolve_arguments(build_parser().parse_args(argv))
     try:
         result = run_benchmark(args)
     except (MmgbsaBenchmarkError, mmgbsa_cost.MmgbsaCostError) as error:

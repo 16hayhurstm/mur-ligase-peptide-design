@@ -15,8 +15,11 @@ directory that already exists.
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -299,3 +302,297 @@ class DefaultsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+# A stub cpptraj. It opens exactly the paths it is given, resolving nothing
+# itself, because whether those paths can be opened from the working directory
+# it is launched in is the thing under test. Real cpptraj exits non-zero with
+# "Could not open input file" when its -i argument cannot be opened, and so
+# does this.
+STUB_CPPTRAJ = '''
+import re, shutil, sys
+from pathlib import Path
+sys.path.insert(0, {tests!r})
+sys.path.insert(0, {python!r})
+from test_mmgbsa_cost import write_dcd_with_frames
+import mmgbsa_cost
+
+arguments = sys.argv[1:]
+script = Path(arguments[arguments.index("-i") + 1])
+if not script.is_file():
+    sys.stderr.write("Error: Could not open input file '%s'\\n" % script)
+    raise SystemExit(1)
+text = script.read_text()
+for name, pattern in (("parm", r"^parm (\\S+)"), ("trajin", r"^trajin (\\S+)")):
+    target = Path(re.search(pattern, text, re.M).group(1))
+    if not target.is_file():
+        sys.stderr.write("Error: could not open %s file '%s'\\n" % (name, target))
+        raise SystemExit(1)
+frames = mmgbsa_cost.dcd_frame_count(
+    Path(re.search(r"^trajin (\\S+)", text, re.M).group(1))
+)["frames"]
+reference = Path({reference!r})
+atoms = sum(
+    1 for line in reference.read_text().splitlines() if line.startswith("ATOM")
+)
+for line in text.splitlines():
+    parts = line.split()
+    if not parts or parts[0] != "trajout":
+        continue
+    target, fmt = Path(parts[1]), parts[2]
+    if not target.parent.is_dir():
+        sys.stderr.write("Error: no directory for output '%s'\\n" % target)
+        raise SystemExit(1)
+    if fmt == "dcd":
+        write_dcd_with_frames(
+            target, [(86.751,) * 3] * frames, atoms=atoms,
+            unit_cell="nobox" not in parts,
+        )
+    elif fmt == "pdb":
+        shutil.copy(reference, target)
+'''
+
+# A stub MMPBSA.py. Same principle: it opens what it is given.
+STUB_MMPBSA = '''
+import sys
+from pathlib import Path
+
+arguments = sys.argv[1:]
+
+def value(flag):
+    return Path(arguments[arguments.index(flag) + 1])
+
+for flag in ("-i", "-cp", "-rp", "-lp", "-y"):
+    target = value(flag)
+    if not target.is_file():
+        sys.stderr.write("Error: cannot open %s file %s\\n" % (flag, target))
+        raise SystemExit(1)
+import re
+text = value("-i").read_text()
+
+def setting(name):
+    found = re.search(name + r"\s*=\s*(\d+)", text)
+    if found is None:
+        sys.stderr.write("Error: no %s in the input file\\n" % name)
+        raise SystemExit(1)
+    return int(found.group(1))
+
+frames = list(range(
+    setting("startframe"), setting("endframe") + 1, setting("interval")
+))
+value("-o").write_text("Stub results\\n")
+value("-eo").write_text(
+    "Frame #,Complex Energy\\n"
+    + "".join("%d,-1.0\\n" % frame for frame in frames)
+)
+'''
+
+
+def write_stub_executables(directory: Path, reference_pdb: Path) -> Path:
+    """Write stub cpptraj and MMPBSA.py into a directory, and return it."""
+    binary_dir = directory / "bin"
+    binary_dir.mkdir()
+    for name, body in (
+        ("cpptraj", STUB_CPPTRAJ), ("MMPBSA.py", STUB_MMPBSA),
+    ):
+        script = binary_dir / f"{name}.py"
+        script.write_text(body.format(
+            tests=str(REPO_ROOT / "tests"),
+            python=str(REPO_ROOT / "python"),
+            reference=str(reference_pdb),
+        ))
+        launcher = binary_dir / name
+        launcher.write_text(
+            f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n'
+        )
+        launcher.chmod(0o755)
+    return binary_dir
+
+
+class WorkingDirectoryTests(unittest.TestCase):
+    """The benchmark launched from a working directory of its own.
+
+    Both subprocesses are given a working directory different from the one the
+    benchmark was launched in -- cpptraj gets the output directory and
+    `MMPBSA.py` gets a run directory one level below it. A relative path built
+    from a relative command-line argument is resolved by the child against that
+    directory, not against the one it was built relative to, so the parent sees
+    the file and the child does not. These tests launch the real script as a
+    real subprocess from a directory that is neither the repository root nor
+    the output directory.
+    """
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.work = Path(self.temporary.name)
+        topology_dir = write_topology_dir(self.work)
+        # A reference PDB with more than one atom, so "fewer atoms after the
+        # strip" is a real comparison against the 500-atom input.
+        (topology_dir / "complex_dry.pdb").write_text("".join(
+            f"ATOM  {index:5d}  CA  ALA A{index:4d}"
+            f"       1.000   2.000   3.000  1.00  0.00\n"
+            for index in range(1, 25)
+        ))
+        write_throughput_dir(self.work)
+        self.bin = write_stub_executables(
+            self.work, topology_dir / "complex_dry.pdb"
+        )
+        self.addCleanup(self.temporary.cleanup)
+
+    def run_benchmark(self, cwd: Path, topology, throughput, out):
+        environment = dict(os.environ)
+        environment["PATH"] = f"{self.bin}{os.pathsep}{environment['PATH']}"
+        return subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "python" / "benchmark_mmgbsa_cost.py"),
+                "--topology-dir", str(topology),
+                "--throughput-dir", str(throughput),
+                "--out-dir", str(out),
+            ],
+            cwd=str(cwd), env=environment,
+            capture_output=True, text=True, timeout=300,
+        )
+
+    def test_relative_arguments_from_the_launch_directory_work(self):
+        # The failing case: relative arguments, and a launch directory that is
+        # not the output directory. Before the fix cpptraj was handed
+        # "out/process_trajectory.cpptraj" while running in "out", and looked
+        # for "out/out/process_trajectory.cpptraj".
+        finished = self.run_benchmark(
+            self.work, "topologies", "throughput", "out",
+        )
+        self.assertEqual(
+            finished.returncode, 0,
+            f"stdout:\n{finished.stdout}\nstderr:\n{finished.stderr}",
+        )
+        self.assertTrue((self.work / "out" / "mmgbsa_cost_result.json").is_file())
+
+    def test_absolute_arguments_work(self):
+        finished = self.run_benchmark(
+            self.work,
+            self.work / "topologies",
+            self.work / "throughput",
+            self.work / "absolute_out",
+        )
+        self.assertEqual(
+            finished.returncode, 0,
+            f"stdout:\n{finished.stdout}\nstderr:\n{finished.stderr}",
+        )
+
+    def test_a_launch_directory_above_the_inputs_works(self):
+        # Relative arguments that descend through a directory, launched from
+        # the parent of everything.
+        nested = self.work / "nested"
+        nested.mkdir()
+        finished = self.run_benchmark(
+            self.work, "topologies", "throughput", "nested/out",
+        )
+        self.assertEqual(
+            finished.returncode, 0,
+            f"stdout:\n{finished.stdout}\nstderr:\n{finished.stderr}",
+        )
+        self.assertTrue((nested / "out" / "cpptraj.log").is_file())
+
+    def test_every_path_in_the_generated_script_is_absolute(self):
+        # The direct regression on the root cause: the script cpptraj reads
+        # must name no relative path, because cpptraj reads it from elsewhere.
+        finished = self.run_benchmark(
+            self.work, "topologies", "throughput", "out",
+        )
+        self.assertEqual(finished.returncode, 0, finished.stderr)
+        script = (self.work / "out" / "process_trajectory.cpptraj").read_text()
+        for line in script.splitlines():
+            parts = line.split()
+            if not parts or parts[0] not in ("parm", "trajin", "trajout"):
+                continue
+            self.assertTrue(
+                Path(parts[1]).is_absolute(),
+                f"{parts[0]} names a relative path: {parts[1]}",
+            )
+
+    def test_the_mmpbsa_arguments_are_absolute(self):
+        # MMPBSA.py runs one directory below the output directory, so the same
+        # defect there would have gone unnoticed until cpptraj was fixed.
+        finished = self.run_benchmark(
+            self.work, "topologies", "throughput", "out",
+        )
+        self.assertEqual(finished.returncode, 0, finished.stderr)
+        result = json.loads(
+            (self.work / "out" / "mmgbsa_cost_result.json").read_text()
+        )
+        for run in result["runs"]:
+            command = run["command"]
+            for flag in ("-i", "-o", "-eo", "-cp", "-rp", "-lp", "-y"):
+                argument = command[command.index(flag) + 1]
+                self.assertTrue(
+                    Path(argument).is_absolute(),
+                    f"{flag} names a relative path: {argument}",
+                )
+
+    def test_the_resolved_directories_are_recorded(self):
+        finished = self.run_benchmark(
+            self.work, "topologies", "throughput", "out",
+        )
+        self.assertEqual(finished.returncode, 0, finished.stderr)
+        result = json.loads(
+            (self.work / "out" / "mmgbsa_cost_result.json").read_text()
+        )
+        self.assertTrue(
+            Path(result["inputs"]["topology_dir"]).is_absolute()
+        )
+
+
+class PathResolutionTests(unittest.TestCase):
+    """The resolver itself."""
+
+    def test_a_relative_path_resolves_against_the_current_directory(self):
+        with tempfile.TemporaryDirectory() as name:
+            directory = Path(name).resolve()
+            previous = Path.cwd()
+            os.chdir(directory)
+            try:
+                resolved = cost_benchmark.absolute("inner/file.txt")
+            finally:
+                os.chdir(previous)
+            self.assertTrue(resolved.is_absolute())
+            self.assertEqual(resolved, directory / "inner" / "file.txt")
+
+    def test_a_path_that_does_not_exist_yet_still_resolves(self):
+        # --out-dir must not exist; resolution of a missing path is lexical.
+        with tempfile.TemporaryDirectory() as name:
+            resolved = cost_benchmark.absolute(Path(name) / "not_created_yet")
+            self.assertTrue(resolved.is_absolute())
+            self.assertFalse(resolved.exists())
+
+    def test_an_absolute_path_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as name:
+            directory = Path(name).resolve()
+            self.assertEqual(cost_benchmark.absolute(directory), directory)
+
+    def test_resolve_arguments_makes_every_directory_absolute(self):
+        namespace = argparse.Namespace(
+            topology_dir=Path("topologies"),
+            throughput_dir=Path("throughput"),
+            out_dir=Path("out"),
+        )
+        resolved = cost_benchmark.resolve_arguments(namespace)
+        for name in ("topology_dir", "throughput_dir", "out_dir"):
+            self.assertTrue(getattr(resolved, name).is_absolute())
+
+    def test_resolve_arguments_is_idempotent(self):
+        namespace = argparse.Namespace(
+            topology_dir=Path("topologies"),
+            throughput_dir=Path("throughput"),
+            out_dir=Path("out"),
+        )
+        once = cost_benchmark.resolve_arguments(namespace)
+        values = {
+            name: getattr(once, name)
+            for name in ("topology_dir", "throughput_dir", "out_dir")
+        }
+        twice = cost_benchmark.resolve_arguments(once)
+        for name, value in values.items():
+            self.assertEqual(getattr(twice, name), value)
