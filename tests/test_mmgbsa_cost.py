@@ -1065,3 +1065,135 @@ class SummaryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MmpbsaNamelistCompatibilityTests(unittest.TestCase):
+    """The input file against the interface the installed MMPBSA.py offers.
+
+    MMPBSA.py 14's `&gb` parser has no `intdiel` or `extdiel`; those were added
+    later. `epsin` and `epsout` are the Poisson-Boltzmann solver's variables
+    and belong to `&pb`, not to a Generalised Born calculation. A run was lost
+    to the first of these, which is why the keys are now data the preflight can
+    put to the real parser one at a time.
+    """
+
+    def setUp(self):
+        self.selection = mmgbsa_cost.frame_selection(20, 5)
+        self.gb_model = mmgbsa_cost.gb_model_record()
+        self.text = mmgbsa_cost.mmpbsa_input_text(
+            self.selection, self.gb_model, "test"
+        )
+
+    def test_no_dielectric_keys_are_written(self):
+        for key in ("intdiel", "extdiel", "epsin", "epsout"):
+            self.assertNotIn(key, self.text)
+
+    def test_the_gb_model_is_unchanged(self):
+        self.assertIn("igb=2,", self.text)
+        self.assertIn("saltcon=0.15,", self.text)
+
+    def test_the_nonpolar_settings_are_unchanged(self):
+        self.assertIn("surften=0.0072,", self.text)
+        self.assertIn("surfoff=0.0,", self.text)
+        self.assertIn("molsurf=0,", self.text)
+
+    def test_entropy_and_decomposition_stay_excluded(self):
+        self.assertIn("entropy=0,", self.text)
+        self.assertNotIn("&decomp", self.text)
+        self.assertNotIn("idecomp", self.text)
+
+    def test_the_intended_dielectrics_are_still_recorded(self):
+        # Dropping the keys must not drop the intent. The values are the ones
+        # the benchmark means to use; what changed is how they are obtained.
+        self.assertEqual(self.gb_model["interior_dielectric"], 1.0)
+        self.assertEqual(self.gb_model["exterior_dielectric"], 78.5)
+
+    def test_the_record_says_they_are_not_set_in_the_input(self):
+        # A default that happens to be right is a weaker guarantee than a
+        # setting, and the record must not read as though it were a setting.
+        self.assertFalse(self.gb_model["dielectrics_set_in_input"])
+        self.assertIn("sander", self.gb_model["dielectric_source"])
+        self.assertIsNone(self.gb_model["dielectrics_established_by"])
+        self.assertIn("&pb", self.gb_model["dielectric_note"])
+
+    def test_every_key_can_be_offered_to_the_parser_on_its_own(self):
+        namelists = mmgbsa_cost.mmpbsa_namelists(
+            self.selection, self.gb_model
+        )
+        offered = [
+            (name, key) for name, entries in namelists for key, _ in entries
+        ]
+        self.assertGreater(len(offered), 0)
+        for name, key in offered:
+            probe = mmgbsa_cost.single_key_input_text(name, key, 1)
+            self.assertIn(f"&{name}", probe)
+            self.assertIn(f"  {key}=1,", probe)
+            # A probe carries one key, so the parser's complaint names it.
+            body = [
+                line for line in probe.splitlines()
+                if line.startswith("  ")
+            ]
+            self.assertEqual(len(body), 1)
+
+    def test_a_general_key_probe_writes_only_the_general_namelist(self):
+        probe = mmgbsa_cost.single_key_input_text("general", "startframe", 1)
+        self.assertNotIn("&gb", probe)
+
+    def test_a_gb_key_probe_still_writes_the_required_general_namelist(self):
+        probe = mmgbsa_cost.single_key_input_text("gb", "igb", 2)
+        self.assertIn("&general", probe)
+        self.assertIn("&gb", probe)
+
+    def test_the_rendered_namelists_match_the_data(self):
+        namelists = mmgbsa_cost.mmpbsa_namelists(
+            self.selection, self.gb_model
+        )
+        for name, entries in namelists:
+            self.assertIn(f"&{name}", self.text)
+            for key, value in entries:
+                self.assertIn(f"  {key}={value},", self.text)
+
+    def test_the_frame_selection_still_reaches_the_input(self):
+        self.assertIn(f"startframe={self.selection['start_frame']},", self.text)
+        self.assertIn(f"endframe={self.selection['end_frame']},", self.text)
+        self.assertIn(f"interval={self.selection['interval']},", self.text)
+
+
+class UnknownVariableTests(unittest.TestCase):
+    """Reading MMPBSA.py's complaint, so a probe can name the key to drop."""
+
+    def test_the_key_and_namelist_are_extracted(self):
+        self.assertEqual(
+            mmgbsa_cost.unknown_variable(
+                "InputError: Unknown variable intdiel in &gb"
+            ),
+            ("intdiel", "gb"),
+        )
+
+    def test_a_different_key_is_extracted(self):
+        self.assertEqual(
+            mmgbsa_cost.unknown_variable("Unknown variable foo in &general"),
+            ("foo", "general"),
+        )
+
+    def test_output_without_a_complaint_gives_nothing(self):
+        self.assertIsNone(
+            mmgbsa_cost.unknown_variable("Error: cannot open prmtop")
+        )
+
+    def test_a_parse_failure_is_distinguished_from_a_later_failure(self):
+        self.assertFalse(
+            mmgbsa_cost.input_was_parsed(
+                "InputError: Unknown variable intdiel in &gb"
+            )
+        )
+        self.assertFalse(mmgbsa_cost.input_was_parsed("Input file error"))
+
+    def test_a_missing_file_means_the_input_parsed(self):
+        # The expected outcome of a preflight: the keys were accepted and the
+        # run stopped on what was deliberately not supplied.
+        self.assertTrue(
+            mmgbsa_cost.input_was_parsed(
+                "Error: Could not open trajectory file 'missing.dcd'"
+            )
+        )

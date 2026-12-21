@@ -532,6 +532,163 @@ def process_trajectory(
     return record
 
 
+def probe_one_key(
+    mmpbsa: str,
+    namelist: str,
+    key: str,
+    value: object,
+    directory: Path,
+    timeout: float,
+) -> Dict[str, object]:
+    """Put one input-file key to the installed parser, on its own.
+
+    The invocation is expected to fail: no topology or trajectory is given. The
+    question is only *how* it fails. MMPBSA.py reads and validates its input
+    file before it opens anything, so an unknown-variable complaint means the
+    key is not supported by this version, and any other failure means the key
+    was accepted and the run stopped later, on the missing files.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    input_path = directory / f"{namelist}_{key}.in"
+    input_path.write_text(
+        mmgbsa_cost.single_key_input_text(
+            namelist, key, value, f"probe {namelist}.{key}"
+        )
+    )
+    try:
+        finished = subprocess.run(
+            [mmpbsa, "-O", "-i", str(absolute(input_path))],
+            capture_output=True, text=True, timeout=timeout, check=False,
+            env=serial_environment(), cwd=str(directory),
+        )
+        output = (finished.stdout or "") + "\n" + (finished.stderr or "")
+        code: Optional[int] = finished.returncode
+    except subprocess.TimeoutExpired:
+        return {
+            "namelist": namelist, "key": key, "value": value,
+            "supported": None, "return_code": None,
+            "detail": "the probe timed out",
+        }
+    except (OSError, subprocess.SubprocessError) as error:
+        return {
+            "namelist": namelist, "key": key, "value": value,
+            "supported": None, "return_code": None,
+            "detail": f"{type(error).__name__}: {error}",
+        }
+
+    complaint = mmgbsa_cost.unknown_variable(output)
+    rejected = complaint is not None and complaint[0] == key
+    return {
+        "namelist": namelist,
+        "key": key,
+        "value": value,
+        "supported": not rejected,
+        "return_code": code,
+        "detail": (
+            f"rejected: Unknown variable {complaint[0]} in &{complaint[1]}"
+            if complaint is not None
+            else "accepted by the parser; the run stopped later, as expected"
+        ),
+        "log": output[-2000:],
+    }
+
+
+def preflight_input_parsing(
+    args: argparse.Namespace,
+    mmpbsa: str,
+    out_dir: Path,
+    selection: Dict[str, object],
+    gb_model: Dict[str, object],
+) -> Dict[str, object]:
+    """Put the real input file to the real parser before anything is timed.
+
+    One unsupported key stops MMPBSA.py at the first one it meets, so a
+    rendered input file with three of them costs three runs to discover. This
+    writes the input file the timed runs will use, puts it to the installed
+    executable, and -- if the parser rejects anything -- goes on to put **every
+    key to it separately**, so one preflight names every unsupported key rather
+    than the first.
+
+    No topology or trajectory is given, so nothing is evaluated and nothing is
+    timed. The input file is validated before those are opened, which is what
+    makes this cost seconds.
+    """
+    directory = out_dir / "preflight"
+    directory.mkdir(parents=True, exist_ok=False)
+    namelists = mmgbsa_cost.mmpbsa_namelists(selection, gb_model)
+    input_path = directory / "preflight.in"
+    input_path.write_text(
+        mmgbsa_cost.mmpbsa_input_text(selection, gb_model, "preflight")
+    )
+
+    started = time.perf_counter()
+    try:
+        finished = subprocess.run(
+            [mmpbsa, "-O", "-i", str(absolute(input_path))],
+            capture_output=True, text=True,
+            timeout=args.run_timeout_seconds, check=False,
+            env=serial_environment(), cwd=str(directory),
+        )
+        output = (finished.stdout or "") + "\n" + (finished.stderr or "")
+    except (OSError, subprocess.SubprocessError) as error:
+        raise MmgbsaBenchmarkError(
+            f"The input-file preflight could not run MMPBSA.py: "
+            f"{type(error).__name__}: {error}"
+        ) from error
+    elapsed = time.perf_counter() - started
+    (directory / "preflight.log").write_text(output)
+
+    parsed = mmgbsa_cost.input_was_parsed(output)
+    record: Dict[str, object] = {
+        "input_file": str(input_path),
+        "log": str(directory / "preflight.log"),
+        "seconds": elapsed,
+        "input_parsed": parsed,
+        "keys_offered": [
+            {"namelist": name, "key": key}
+            for name, entries in namelists for key, _ in entries
+        ],
+        "note": (
+            "The input file the timed runs will use, put to the installed "
+            "MMPBSA.py with no topology or trajectory. MMPBSA.py validates "
+            "its input before it opens anything, so this costs seconds and "
+            "evaluates no energy. A failure here is a failure of the input "
+            "file; a failure on the missing files is the expected outcome."
+        ),
+    }
+
+    if not parsed:
+        # Name every unsupported key, not only the first.
+        probes = [
+            probe_one_key(
+                mmpbsa, name, key, value, directory / "keys",
+                args.run_timeout_seconds,
+            )
+            for name, entries in namelists for key, value in entries
+        ]
+        record["key_probes"] = probes
+        unsupported = [
+            f"&{probe['namelist']}.{probe['key']}"
+            for probe in probes if probe["supported"] is False
+        ]
+        undetermined = [
+            f"&{probe['namelist']}.{probe['key']}"
+            for probe in probes if probe["supported"] is None
+        ]
+        record["unsupported_keys"] = unsupported
+        record["undetermined_keys"] = undetermined
+        raise MmgbsaBenchmarkError(
+            "The generated MM/GBSA input file was rejected by the installed "
+            f"MMPBSA.py. Unsupported keys: {unsupported or 'none identified'}"
+            + (f"; undetermined: {undetermined}" if undetermined else "")
+            + f". Every key was put to the parser separately, so this is the "
+            f"complete list rather than the first failure. See "
+            f"{directory / 'preflight.log'} and {directory / 'keys'}. No "
+            "calculation was timed."
+        )
+    return record
+
+
 def run_one_mmgbsa(
     args: argparse.Namespace,
     topologies: Dict[str, object],
@@ -700,6 +857,57 @@ def run_benchmark(args: argparse.Namespace) -> Dict[str, object]:
             "actually present are what was used."
         )
 
+    # --preflight-only stops here, before cpptraj. The point of the preflight
+    # is to find an input-file fault in seconds, so it must be reachable
+    # without first processing a trajectory. The frame count comes from the
+    # input trajectory; imaging and stripping remove atoms, not frames, which
+    # process_trajectory verifies when it does run.
+    if args.preflight_only:
+        preflight = preflight_input_parsing(
+            args, executables["MMPBSA.py"], out_dir,
+            mmgbsa_cost.frame_selection(
+                trajectory["header"]["frames"], min(args.snapshot_counts)
+            ),
+            gb_model,
+        )
+        preflight_result: Dict[str, object] = {
+            "schema": SCHEMA,
+            "preflight_only": True,
+            "input_preflight": preflight,
+            "run_utc": datetime.now(timezone.utc).isoformat(),
+            "git_revision": md_complex_checks.git_revision(
+                Path(__file__).resolve().parent.parent
+            ),
+            "gb_model": gb_model,
+            "inputs": {
+                "topology_dir": str(args.topology_dir),
+                "throughput_dir": str(args.throughput_dir),
+                "out_dir": str(out_dir),
+            },
+            "elapsed_seconds": time.perf_counter() - started,
+            "failures": [],
+            "warnings": [],
+            "note": (
+                "Input-file preflight only. No trajectory was processed and no "
+                "energy was evaluated, so there is no timing here."
+            ),
+        }
+        # Written out like any other run, so a preflight leaves a record.
+        result_path = out_dir / "preflight_result.json"
+        summary_path = out_dir / "preflight_summary.txt"
+        preflight_result["outputs"] = {
+            "result_json": str(result_path),
+            "summary_text": str(summary_path),
+        }
+        result_path.write_text(json.dumps(preflight_result, indent=2) + "\n")
+        summary_path.write_text(
+            "MM/GBSA input-file preflight\n"
+            f"Input file: {preflight['input_file']}\n"
+            f"Parsed:     {preflight['input_parsed']}\n"
+            f"Keys:       {len(preflight['keys_offered'])}\n"
+        )
+        return preflight_result
+
     processing = process_trajectory(args, topologies, trajectory, out_dir)
     available_frames = processing["frames_processed"]
     if processing["frames_processed_source"].startswith("assumed"):
@@ -722,6 +930,13 @@ def run_benchmark(args: argparse.Namespace) -> Dict[str, object]:
             "alone."
         )
 
+    # The input file goes to the real parser before any calculation is timed.
+    # It costs seconds and it is the step that would have turned an overnight
+    # failure into an immediate one.
+    preflight = preflight_input_parsing(
+        args, executables["MMPBSA.py"], out_dir, selections[0], gb_model
+    )
+
     runs: List[Dict[str, object]] = []
     for count, selection in zip(args.snapshot_counts, selections):
         label = f"snapshots_{count:02d}"
@@ -738,6 +953,7 @@ def run_benchmark(args: argparse.Namespace) -> Dict[str, object]:
 
     result: Dict[str, object] = {
         "schema": SCHEMA,
+        "input_preflight": preflight,
         "run_utc": datetime.now(timezone.utc).isoformat(),
         "git_revision": md_complex_checks.git_revision(
             Path(__file__).resolve().parent.parent
@@ -846,6 +1062,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument(
+        "--preflight-only", action="store_true",
+        help=(
+            "Put the generated input file to the installed MMPBSA.py and "
+            "stop. Processes no trajectory and evaluates no energy; names "
+            "every input-file key the parser rejects, not just the first"
+        ),
+    )
+    parser.add_argument(
         "--expected-throughput-result-sha256", default=None,
         help=(
             "Require throughput_result.json to have this digest, binding the "
@@ -885,7 +1109,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"MM/GBSA cost benchmark could not run: {error}", file=sys.stderr)
         return 2
 
-    print(mmgbsa_cost.human_summary(result))
+    if result.get("preflight_only"):
+        preflight = result["input_preflight"]
+        print("MM/GBSA input-file preflight")
+        print("=" * 44)
+        print(f"Input file:   {preflight['input_file']}")
+        print(f"Log:          {preflight['log']}")
+        print(f"Keys offered: {len(preflight['keys_offered'])}")
+        print(f"Parsed:       {preflight['input_parsed']}")
+        print(f"Seconds:      {preflight['seconds']:.2f}")
+        print()
+        print(
+            "The input file is accepted by the installed MMPBSA.py. No "
+            "calculation was run."
+        )
+    else:
+        print(mmgbsa_cost.human_summary(result))
     print()
     print("Result:", result["outputs"]["result_json"])
     print("Summary:", result["outputs"]["summary_text"])

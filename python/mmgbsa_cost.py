@@ -36,9 +36,10 @@ Definitions used throughout
 from __future__ import annotations
 
 import math
+import re
 import struct
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 SCHEMA = "mur-ligase-md-mmgbsa-cost/1"
 
@@ -217,6 +218,35 @@ def selections_are_nested(selections: Sequence[Dict[str, object]]) -> Dict[str, 
     }
 
 
+# The dielectrics MM/GBSA is to use. They are not written into the `&gb`
+# namelist: `intdiel` and `extdiel` were added to MMPBSA.py's `&gb` parser
+# after the version installed on Epicac, which rejects them outright
+# ("Unknown variable intdiel in &gb"). `epsin` and `epsout` are the
+# Poisson-Boltzmann solver's variables and belong to `&pb`; writing them into
+# `&gb` would either be rejected in turn or accepted and ignored, and an
+# ignored dielectric is worse than a rejected one.
+#
+# So the values below are *not* set by this input file. They are what sander
+# applies for a Generalised Born calculation when nothing sets them, and they
+# are already the values this benchmark intends. What that means in practice:
+# the intended model is obtained, but by the engine's defaults rather than by
+# instruction, which is a weaker guarantee and is recorded as such. The
+# preflight is what establishes the effective values on the installed
+# AmberTools rather than asserting them from documentation; until it has run,
+# `established_by` says they are unconfirmed.
+GB_DIELECTRIC_NOTE = (
+    "Not set in the input file. MMPBSA.py 14's &gb parser has no intdiel or "
+    "extdiel, and epsin/epsout are &pb variables for the Poisson-Boltzmann "
+    "solver, not GB. The calculation therefore takes sander's own GB "
+    "dielectrics. These are the intended values, obtained by default rather "
+    "than by instruction: a weaker guarantee, recorded rather than hidden. "
+    "They are not confirmed here. To establish them, run one frame with "
+    "keep_files=2 and read intdiel and extdiel out of the sander mdin "
+    "MMPBSA.py generates; until that is done, dielectrics_established_by "
+    "stays null and these values are the intent, not a measurement."
+)
+
+
 def gb_model_record(
     igb: int = DEFAULT_IGB,
     radius_set: str = DEFAULT_RADIUS_SET,
@@ -256,6 +286,10 @@ def gb_model_record(
         "salt_concentration_molar": float(salt_concentration_molar),
         "interior_dielectric": float(interior_dielectric),
         "exterior_dielectric": float(exterior_dielectric),
+        "dielectrics_set_in_input": False,
+        "dielectric_source": "sander's Generalised Born defaults",
+        "dielectrics_established_by": None,
+        "dielectric_note": GB_DIELECTRIC_NOTE,
         "nonpolar_term": "LCPO solvent-accessible surface area",
         "entropy": False,
         "per_residue_decomposition": False,
@@ -275,6 +309,50 @@ def gb_model_record(
     }
 
 
+def mmpbsa_namelists(
+    selection: Dict[str, object],
+    gb_model: Dict[str, object],
+) -> List[Tuple[str, List[Tuple[str, object]]]]:
+    """The namelists to write, as ordered (name, [(key, value)]) pairs.
+
+    Built as data rather than as text so that each key can be put to the
+    installed parser on its own. One unsupported key in a rendered input file
+    stops the parse at the first one it meets, which is how a sequence of
+    overnight failures happens, one key at a time.
+    """
+    return [
+        ("general", [
+            ("startframe", selection["start_frame"]),
+            ("endframe", selection["end_frame"]),
+            ("interval", selection["interval"]),
+            ("verbose", 1),
+            ("keep_files", 0),
+            ("entropy", 0),
+        ]),
+        ("gb", [
+            ("igb", gb_model["igb"]),
+            ("saltcon", gb_model["salt_concentration_molar"]),
+            ("surften", 0.0072),
+            ("surfoff", 0.0),
+            ("molsurf", 0),
+        ]),
+    ]
+
+
+def render_namelists(
+    namelists: Sequence[Tuple[str, Sequence[Tuple[str, object]]]],
+    title: str,
+) -> str:
+    """Render namelists in MMPBSA.py's input-file format."""
+    lines = [title]
+    for name, entries in namelists:
+        lines.append(f"&{name}")
+        for key, value in entries:
+            lines.append(f"  {key}={value},")
+        lines.append("/")
+    return "\n".join(lines) + "\n"
+
+
 def mmpbsa_input_text(
     selection: Dict[str, object],
     gb_model: Dict[str, object],
@@ -284,30 +362,59 @@ def mmpbsa_input_text(
 
     Every setting the calculation depends on is written explicitly, including
     those that happen to equal the program's defaults, so the input file is a
-    complete record of what was asked for and does not change meaning with the
-    AmberTools version.
+    complete record of what was asked for -- with the one exception of the
+    dielectrics, which this version's `&gb` parser will not accept and which
+    are therefore taken from the engine. See `GB_DIELECTRIC_NOTE`.
     """
-    lines = [
+    return render_namelists(
+        mmpbsa_namelists(selection, gb_model),
         f"MurC-peptide MM/GBSA computational cost benchmark -- {description}",
-        "&general",
-        f"  startframe={selection['start_frame']},",
-        f"  endframe={selection['end_frame']},",
-        f"  interval={selection['interval']},",
-        "  verbose=1,",
-        "  keep_files=0,",
-        "  entropy=0,",
-        "/",
-        "&gb",
-        f"  igb={gb_model['igb']},",
-        f"  saltcon={gb_model['salt_concentration_molar']},",
-        f"  intdiel={gb_model['interior_dielectric']},",
-        f"  extdiel={gb_model['exterior_dielectric']},",
-        "  surften=0.0072,",
-        "  surfoff=0.0,",
-        "  molsurf=0,",
-        "/",
-    ]
-    return "\n".join(lines) + "\n"
+    )
+
+
+def single_key_input_text(
+    namelist: str, key: str, value: object, title: str = "key probe"
+) -> str:
+    """An input file carrying one key, for putting that key to the parser.
+
+    `&general` is always present because MMPBSA.py requires it; when the key
+    under test is a `&general` key it is the only one written.
+    """
+    if namelist == "general":
+        namelists = [("general", [(key, value)])]
+    else:
+        namelists = [("general", []), (namelist, [(key, value)])]
+    return render_namelists(namelists, title)
+
+
+def unknown_variable(text: str) -> Optional[Tuple[str, str]]:
+    """Find an MMPBSA.py unknown-variable complaint, as (key, namelist).
+
+    The message is `Unknown variable <key> in &<namelist>`. Returning the pair
+    rather than a boolean is what lets a probe say which key to drop, instead
+    of only that something was wrong.
+    """
+    found = re.search(
+        r"Unknown variable\s+(\S+)\s+in\s+&(\w+)", text
+    )
+    if found is None:
+        return None
+    return found.group(1), found.group(2)
+
+
+def input_was_parsed(text: str) -> bool:
+    """Whether the output shows the input file got past the parser.
+
+    An unknown variable, a bad value and a missing namelist are all raised
+    while reading the input file, before any topology is opened. Anything else
+    -- a missing trajectory, a missing prmtop -- means the parse succeeded,
+    which is what a parse preflight is asking.
+    """
+    return not any(
+        marker in text for marker in (
+            "Unknown variable", "InputError", "Input file error",
+        )
+    )
 
 
 def cpptraj_script_text(

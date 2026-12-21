@@ -314,8 +314,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 STUB_CPPTRAJ = '''
 import re, shutil, sys
 from pathlib import Path
-sys.path.insert(0, {tests!r})
-sys.path.insert(0, {python!r})
+sys.path.insert(0, "@TESTS@")
+sys.path.insert(0, "@PYTHON@")
 from test_mmgbsa_cost import write_dcd_with_frames
 import mmgbsa_cost
 
@@ -333,7 +333,7 @@ for name, pattern in (("parm", r"^parm (\\S+)"), ("trajin", r"^trajin (\\S+)")):
 frames = mmgbsa_cost.dcd_frame_count(
     Path(re.search(r"^trajin (\\S+)", text, re.M).group(1))
 )["frames"]
-reference = Path({reference!r})
+reference = Path("@REFERENCE@")
 atoms = sum(
     1 for line in reference.read_text().splitlines() if line.startswith("ATOM")
 )
@@ -364,7 +364,40 @@ arguments = sys.argv[1:]
 def value(flag):
     return Path(arguments[arguments.index(flag) + 1])
 
+# The installed MMPBSA.py 14 validates its input file before it opens any
+# topology or trajectory, and rejects a key it does not know. This stub does
+# the same, with the same message, so a key this version would reject fails
+# here too.
+SUPPORTED = {
+    "general": {
+        "startframe", "endframe", "interval", "verbose", "keep_files",
+        "entropy", "netcdf", "strip_mask", "receptor_mask", "ligand_mask",
+    },
+    "gb": {
+        "igb", "saltcon", "surften", "surfoff", "molsurf", "probe",
+        "msoffset", "ifqnt",
+    },
+}
+import re as _re
+namelist = None
+for line in value("-i").read_text().splitlines():
+    stripped = line.strip()
+    if stripped.startswith("&"):
+        namelist = stripped[1:].strip()
+        continue
+    if stripped in ("/", "") or namelist is None:
+        continue
+    key = stripped.split("=")[0].strip()
+    if key not in SUPPORTED.get(namelist, set()):
+        sys.stderr.write(
+            "InputError: Unknown variable %s in &%s\\n" % (key, namelist)
+        )
+        raise SystemExit(1)
+
 for flag in ("-i", "-cp", "-rp", "-lp", "-y"):
+    if flag not in arguments:
+        sys.stderr.write("Error: missing %s\\n" % flag)
+        raise SystemExit(1)
     target = value(flag)
     if not target.is_file():
         sys.stderr.write("Error: cannot open %s file %s\\n" % (flag, target))
@@ -373,7 +406,7 @@ import re
 text = value("-i").read_text()
 
 def setting(name):
-    found = re.search(name + r"\s*=\s*(\d+)", text)
+    found = re.search(name + r"\\s*=\\s*(\\d+)", text)
     if found is None:
         sys.stderr.write("Error: no %s in the input file\\n" % name)
         raise SystemExit(1)
@@ -398,11 +431,16 @@ def write_stub_executables(directory: Path, reference_pdb: Path) -> Path:
         ("cpptraj", STUB_CPPTRAJ), ("MMPBSA.py", STUB_MMPBSA),
     ):
         script = binary_dir / f"{name}.py"
-        script.write_text(body.format(
-            tests=str(REPO_ROOT / "tests"),
-            python=str(REPO_ROOT / "python"),
-            reference=str(reference_pdb),
-        ))
+        source = body
+        for token, path in (
+            ("@TESTS@", REPO_ROOT / "tests"),
+            ("@PYTHON@", REPO_ROOT / "python"),
+            ("@REFERENCE@", reference_pdb),
+        ):
+            # Replaced including the quotes, so the path is inserted as a
+            # Python literal and a brace in the stub body means a brace.
+            source = source.replace(f'"{token}"', repr(str(path)))
+        script.write_text(source)
         launcher = binary_dir / name
         launcher.write_text(
             f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n'
@@ -596,3 +634,118 @@ class PathResolutionTests(unittest.TestCase):
         twice = cost_benchmark.resolve_arguments(once)
         for name, value in values.items():
             self.assertEqual(getattr(twice, name), value)
+
+
+class PreflightTests(unittest.TestCase):
+    """The input file put to a real executable before anything is timed."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.work = Path(self.temporary.name)
+        topology_dir = write_topology_dir(self.work)
+        (topology_dir / "complex_dry.pdb").write_text("".join(
+            f"ATOM  {index:5d}  CA  ALA A{index:4d}"
+            f"       1.000   2.000   3.000  1.00  0.00\n"
+            for index in range(1, 25)
+        ))
+        write_throughput_dir(self.work)
+        self.bin = write_stub_executables(
+            self.work, topology_dir / "complex_dry.pdb"
+        )
+        self.addCleanup(self.temporary.cleanup)
+
+    def run_benchmark(self, out, *extra):
+        environment = dict(os.environ)
+        environment["PATH"] = f"{self.bin}{os.pathsep}{environment['PATH']}"
+        return subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "python" / "benchmark_mmgbsa_cost.py"),
+                "--topology-dir", "topologies",
+                "--throughput-dir", "throughput",
+                "--out-dir", str(out),
+                *extra,
+            ],
+            cwd=str(self.work), env=environment,
+            capture_output=True, text=True, timeout=300,
+        )
+
+    def reject(self, namelist, key):
+        """Make the stub MMPBSA.py reject one key, as version 14 rejects
+        intdiel."""
+        script = self.bin / "MMPBSA.py.py"
+        source = script.read_text()
+        marker = f'"{key}",'
+        self.assertIn(marker, source, f"{key} is not in the stub's key set")
+        script.write_text(source.replace(marker, "", 1))
+
+    def test_the_generated_input_passes_the_parser(self):
+        finished = self.run_benchmark("out", "--preflight-only")
+        self.assertEqual(
+            finished.returncode, 0,
+            f"stdout:\n{finished.stdout}\nstderr:\n{finished.stderr}",
+        )
+        self.assertIn("accepted by the installed MMPBSA.py", finished.stdout)
+
+    def test_preflight_only_processes_no_trajectory(self):
+        # The point of a preflight is to cost seconds, so it must not run
+        # cpptraj first.
+        finished = self.run_benchmark("out", "--preflight-only")
+        self.assertEqual(finished.returncode, 0, finished.stderr)
+        self.assertFalse((self.work / "out" / "cpptraj.log").exists())
+        self.assertFalse(
+            (self.work / "out" / "complex_dry_imaged.dcd").exists()
+        )
+
+    def test_a_rejected_key_stops_the_run_before_any_timing(self):
+        # The failure that was met on Epicac: a key this version does not know.
+        self.reject("gb", "igb")
+        finished = self.run_benchmark("out")
+        self.assertEqual(finished.returncode, 2)
+        self.assertIn("rejected by the installed MMPBSA.py", finished.stderr)
+        self.assertIn("&gb.igb", finished.stderr)
+        self.assertFalse((self.work / "out" / "snapshots_05").exists())
+
+    def test_every_rejected_key_is_named_not_only_the_first(self):
+        # Three unsupported keys would otherwise cost three runs to find.
+        for key in ("igb", "saltcon", "molsurf"):
+            self.reject("gb", key)
+        finished = self.run_benchmark("out", "--preflight-only")
+        self.assertEqual(finished.returncode, 2)
+        for key in ("&gb.igb", "&gb.saltcon", "&gb.molsurf"):
+            self.assertIn(key, finished.stderr)
+
+    def test_a_supported_key_is_not_reported_as_unsupported(self):
+        self.reject("gb", "molsurf")
+        finished = self.run_benchmark("out", "--preflight-only")
+        self.assertEqual(finished.returncode, 2)
+        self.assertIn("&gb.molsurf", finished.stderr)
+        self.assertNotIn("&gb.igb", finished.stderr)
+        self.assertNotIn("&general.startframe", finished.stderr)
+
+    def test_the_preflight_is_recorded_in_the_result(self):
+        finished = self.run_benchmark("out")
+        self.assertEqual(finished.returncode, 0, finished.stderr)
+        result = json.loads(
+            (self.work / "out" / "mmgbsa_cost_result.json").read_text()
+        )
+        preflight = result["input_preflight"]
+        self.assertTrue(preflight["input_parsed"])
+        self.assertEqual(len(preflight["keys_offered"]), 11)
+        self.assertTrue(Path(preflight["input_file"]).is_absolute())
+
+    def test_the_preflight_runs_before_the_timed_calculations(self):
+        finished = self.run_benchmark("out")
+        self.assertEqual(finished.returncode, 0, finished.stderr)
+        self.assertTrue((self.work / "out" / "preflight" / "preflight.in").is_file())
+
+    def test_the_dielectric_provenance_reaches_the_result(self):
+        finished = self.run_benchmark("out")
+        self.assertEqual(finished.returncode, 0, finished.stderr)
+        result = json.loads(
+            (self.work / "out" / "mmgbsa_cost_result.json").read_text()
+        )
+        gb_model = result["gb_model"]
+        self.assertEqual(gb_model["interior_dielectric"], 1.0)
+        self.assertEqual(gb_model["exterior_dielectric"], 78.5)
+        self.assertFalse(gb_model["dielectrics_set_in_input"])

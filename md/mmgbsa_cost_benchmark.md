@@ -162,6 +162,54 @@ Salt screening is set analytically to 0.15 M, matching the concentration
 requested of the preparation stage. The explicit ions are stripped before this
 stage, so the salt is represented once and in one place.
 
+**The dielectrics are the engine's, not this input file's.** The intended
+values are an interior dielectric of 1.0 and an exterior of 78.5, and they are
+recorded, but they are *not written into the `&gb` namelist*. The installed
+MMPBSA.py 14 has no `intdiel` or `extdiel` in its `&gb` parser — those were
+added in a later AmberTools — and rejects them outright: `Unknown variable
+intdiel in &gb`, which cost one run. `epsin` and `epsout`, which this version
+does accept, are the **Poisson–Boltzmann solver's** variables and belong to
+`&pb`; writing them into `&gb` would either be rejected in turn or accepted and
+ignored, and an ignored dielectric is worse than a rejected one, because the
+input file would then read as though it had set something.
+
+So the calculation takes sander's own Generalised Born dielectrics. Those are
+the intended values — but obtained by default rather than by instruction,
+which is a weaker guarantee, and the record says so rather than hiding it:
+`dielectrics_set_in_input` is `false`, `dielectric_source` names sander's
+defaults, and **`dielectrics_established_by` is `null` until they are
+measured**. They are not confirmed by anything here. To establish them, run one
+frame with `keep_files=2` and read `intdiel` and `extdiel` out of the sander
+`mdin` MMPBSA.py generates; until then they are the intent, not a measurement,
+and should not be quoted as settings.
+
+### The input-file preflight
+
+MMPBSA.py validates its input file before it opens a topology or a trajectory,
+and stops at the **first** key it does not know. Three unsupported keys
+therefore cost three runs to discover, one at a time, each after the
+trajectory has been processed. That is how a parser mismatch turns into a
+sequence of lost evenings.
+
+The namelists are now built as data rather than rendered as text, so each key
+can be put to the installed parser on its own, and a preflight runs before
+anything is timed:
+
+    python python/benchmark_mmgbsa_cost.py ... --preflight-only
+
+It writes the input file the timed runs will use, hands it to the real
+`MMPBSA.py` with no topology and no trajectory, and asks only *how* it fails.
+A complaint about a missing file means every key was accepted. A complaint
+about an unknown variable means it was not — and then **every key is put to
+the parser separately**, so one preflight names the complete set rather than
+the first one. Reintroducing `intdiel` and `extdiel` locally reports
+`Unsupported keys: ['&gb.intdiel', '&gb.extdiel']` in a single pass.
+
+It costs seconds, processes no trajectory, evaluates no energy, and leaves
+`preflight_result.json` behind. The same check also runs unconditionally
+inside a full benchmark, before the first timed calculation, so a parser
+mismatch can no longer be discovered after cpptraj has run.
+
 **Entropy and per-residue decomposition are excluded.** Both multiply the
 cost, and a normal-mode or quasi-harmonic entropy over 20 frames of
 unequilibrated dynamics would not be meaningful in any case. The figures this
@@ -487,9 +535,9 @@ the result files.
 
 ## Testing
 
-Run on the Mac, with Gemmi and NumPy and no MD environment — **105 tests**:
+Run on the Mac, with Gemmi and NumPy and no MD environment — **140 tests**:
 
-- `tests/test_mmgbsa_cost.py` (86): the masks and their one-based refusals;
+- `tests/test_mmgbsa_cost.py` (102): the masks and their one-based refusals;
   frame selection, including that the realised count equals the request across
   every combination of up to 40 frames, the refusal to reuse a frame, and the
   nesting of the 5- and 20-snapshot sets; the GB model's refusal of mismatched
@@ -514,12 +562,16 @@ Run on the Mac, with Gemmi and NumPy and no MD environment — **105 tests**:
   declined rather than mis-parsed, and that reading the boxes leaves the
   file's digest unchanged; and the generated cpptraj script, including that
   `nobox` follows imaging and that no box-setting command appears at all.
-- `tests/test_mmgbsa_benchmark_inputs.py` (19): the guards that decide whether
+- `tests/test_mmgbsa_benchmark_inputs.py` (38): the guards that decide whether
   a timing run may start — refusal of topologies that failed validation, of a
   prmtop replaced after export, of a missing reference PDB, of a trajectory
   that is not the recorded one, of a trajectory carrying no per-frame periodic
   box, and of an existing output directory, plus the serial-thread environment
-  and the CPU allocation record.
+  and the CPU allocation record; the working-directory tests below; and the
+  preflight, including that the generated input passes a parser modelled on
+  MMPBSA.py 14's key set, that a rejected key stops the run before any timing,
+  that every rejected key is named rather than only the first, and that a
+  supported key is not reported as unsupported.
 
 Requires the Epicac `murc-md` environment and skips without it — **101 tests**:
 
@@ -567,6 +619,35 @@ complete system has one nonbonded particle per system particle, so a
 disagreement means the force does not describe that system, which is what a
 freed force looks like.
 
+### Working directories and path resolution
+
+Both subprocesses are given a working directory of their own: cpptraj gets the
+output directory, so that anything it writes without being told where lands
+there, and `MMPBSA.py` gets a fresh run directory one level below, because it
+writes temporary files under fixed names and two runs sharing a directory
+would time the second one reading the first one's leavings.
+
+That makes a relative path a trap. A path built from a relative command-line
+argument is relative to the directory the benchmark was *launched* in, and the
+child resolves it against the directory it was *given*. The parent can see the
+file and the child cannot. It cost one failed run: cpptraj was handed
+`runs/mmgbsa_cost_20261220/process_trajectory.cpptraj` while running inside
+`runs/mmgbsa_cost_20261220`, and looked for that path again beneath it.
+
+**Every path is made absolute in the parent, which is still in the directory
+the relative path was written relative to.** `resolve_arguments` does it to the
+three directory arguments at the command-line boundary, and `absolute` is
+applied again at each subprocess boundary, so a function called directly is
+correct too. Nothing about either machine's layout is written down: resolution
+is against whatever directory the run was launched from.
+
+This is tested with real temporary directories and the real script launched as
+a real subprocess from a directory that is neither the repository root nor the
+output directory, with relative arguments and again with absolute ones, against
+stub executables that open exactly the paths they are given and resolve nothing
+themselves. Reverting the fix makes five of those tests fail, with cpptraj
+reporting the same message the failed run did.
+
 Nothing in either suite runs cpptraj, `MMPBSA.py`, a simulation or a real
 parameterisation. Exporting the real topologies and timing the real runs are
 integration checks on Epicac, where the prepared system and the trajectory
@@ -609,10 +690,23 @@ is a decision for the project record, not something to work around.
 
 Then stage 3b, the timed runs (CPU, serial):
 
+First the preflight, which costs seconds and processes nothing:
+
     python python/benchmark_mmgbsa_cost.py \
       --topology-dir   runs/mmgbsa_topologies_20261220_retry4 \
       --throughput-dir runs/md_throughput_spec_0106_20261218_opencl \
-      --out-dir        runs/mmgbsa_cost_20261219 \
+      --out-dir        runs/mmgbsa_preflight_20261221 \
+      --snapshot-counts 5 20 \
+      --preflight-only
+
+If it names any unsupported key, stop there: the fix is to the input
+generator, and nothing has been spent. Then the benchmark itself, which runs
+the same check again before its first timed calculation:
+
+    python python/benchmark_mmgbsa_cost.py \
+      --topology-dir   runs/mmgbsa_topologies_20261220_retry4 \
+      --throughput-dir runs/md_throughput_spec_0106_20261218_opencl \
+      --out-dir        runs/mmgbsa_cost_20261221_retry3 \
       --expected-throughput-result-sha256 \
         070faa420d686c73635f14333a99d0f2a25f261a9a86c60d3b58804858d67861 \
       --snapshot-counts 5 20 \
