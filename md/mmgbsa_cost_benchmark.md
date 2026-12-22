@@ -18,6 +18,10 @@ Shared helpers live in `python/mmgbsa_cost.py`, which imports nothing beyond
 the standard library, so the frame arithmetic, the input generation, the DCD
 header reading and the cost model can all be tested without AmberTools.
 
+Stage 3b is additionally scripted for the HX2 cluster, as a serial single-core
+Slurm job reusing these validated topologies and the same trajectory; see
+[hx2_benchmarks.md](hx2_benchmarks.md).
+
 ## What this does not establish
 
 Any energy these calculations produce is an MM/GBSA estimate from **200 ps of

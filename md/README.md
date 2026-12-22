@@ -32,9 +32,17 @@ failures.
 The MM/GBSA processing-cost benchmark that consumes that trajectory is
 scripted; see mmgbsa_cost_benchmark.md. It exports AMBER topologies from the
 OpenMM force-field assignment and times serial CPU MMPBSA.py runs over 5 and
-20 snapshots. It has not been run. It measures processing time only, parses no
-energy, and the trajectory it would use is too short and too coarsely sampled,
-and the system too incomplete, for any energy from it to bear on binding.
+20 snapshots. It has been run on Epicac: topology preparation 323.52 s, then
+388.92 s for 5 snapshots and 1,313.11 s for 20, a marginal cost of 61.61 s per
+snapshot. It measures processing time only, parses no energy, and the
+trajectory it uses is too short and too coarsely sampled, and the system too
+incomplete, for any energy from it to bear on binding.
+
+Both benchmarks are additionally scripted for HX2, as two short independent
+Slurm jobs reusing the same prepared system, topologies and trajectory; see
+hx2_benchmarks.md. They have not been run. An H200 through CUDA against an
+A6000 through OpenCL compares two complete hardware and software stacks, not
+two GPUs.
 
 The initial UMA model uses charge -3, annotated at pH 7.4. ANP
 protonation, force-field parameters, manganese treatment and protein

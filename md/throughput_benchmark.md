@@ -19,6 +19,12 @@ Shared, dependency-light helpers live in `python/md_complex_checks.py`
 so the structural checks and the throughput arithmetic can be tested without
 an MD environment.
 
+Stage 2 is additionally scripted for the HX2 cluster, as a Slurm job that
+reuses this prepared system unchanged; see
+[hx2_benchmarks.md](hx2_benchmarks.md), which also records why an H200 through
+CUDA against an A6000 through OpenCL compares two complete stacks rather than
+two GPUs.
+
 ## What this benchmark system is
 
 MurC protein chain A and one standard linear peptide, in TIP3P water, with
