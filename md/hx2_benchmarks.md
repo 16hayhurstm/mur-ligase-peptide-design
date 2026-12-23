@@ -155,6 +155,52 @@ and integrates without a nonfinite energy. It is not a numerical validation,
 and its step rate says nothing about the benchmark system's: argon with a
 short cutoff is not a solvated protein.
 
+### Checking the OpenMM API before the queue
+
+HX2 GPU job 2001794 failed six seconds in, before any CUDA context was
+created, on `unit.nanometre`: a British spelling of a unit OpenMM calls
+`nanometer`. It is a valid Python expression, it parses, and it raises
+`AttributeError` only when it is evaluated — which, for the smoke test, first
+happened inside a GPU allocation.
+
+Two things were changed in response. The spelling was corrected, and the smoke
+test's system construction was moved into `build_argon_system` and
+`build_integrator`, which take no platform and need no device. Every unit
+attribute and every force API call the smoke test makes on an OpenMM object
+now happens inside those two functions.
+
+`python/check_openmm_api.py` calls them. It imports OpenMM, checks that every
+name in `REQUIRED_UNIT_ATTRIBUTES`, `REQUIRED_OPENMM_ATTRIBUTES` and
+`REQUIRED_OPENMM_MEMBERS` exists in the installed OpenMM, reports each
+individually rather than stopping at the first, and then builds the argon
+system and the integrator through the shipped code. Run it on a login node in
+an activated environment and it takes a second:
+
+```bash
+python python/check_openmm_api.py --context-platform Reference
+```
+
+`--context-platform Reference` additionally creates a context and integrates
+twenty steps on a platform that needs no allocated device, which covers
+`Context`, `setPositions` and `getState`. No throughput figure should be read
+from it: wrong platform, argon, twenty steps. It is not the GPU smoke test and
+replaces nothing; it says nothing about whether CUDA can bind to an H200,
+which only the GPU job's own smoke test answers, and which it still answers by
+refusing rather than substituting.
+
+The context property names `Precision` and `DeviceIndex` are the same class of
+run-time-only spelling — OpenMM 7 renamed them from `CudaPrecision` and
+`CudaDeviceIndex`, and an unrecognised property name makes `Context`
+construction raise. They are now declared as `DEVICE_PROPERTY_NAMES`, and the
+compatibility check verifies them against the platform's own property names if
+the platform is registered where it runs. A login node with no GPU driver
+registers no CUDA platform; that is reported, not failed, because it says
+nothing about the compute node.
+
+Nothing in the GPU job changed: the same CUDA requirement, the same H200
+verification, the same settings, the same provenance checks, the same
+scientific validation.
+
 ### Settings
 
 Those already recorded in `throughput_benchmark.md`, so the two runs differ in
@@ -257,6 +303,9 @@ conda activate "$HOME/murc-md-hx2"
 python -m unittest discover -s tests -t tests -p 'test_hx2*.py' -v
 python -m unittest discover -s tests -t tests -p 'test_mmgbsa*.py'
 
+# The OpenMM API the GPU smoke test uses. Seconds, and no GPU.
+python python/check_openmm_api.py --context-platform Reference
+
 # The same transfer check the jobs make, from the repository root.
 sha256sum -c "$HOME/murc-md-hx2-env-20261221/benchmark_inputs/SHA256SUMS"
 
@@ -354,7 +403,7 @@ run on HX2.
 
 ## Tests
 
-`tests/test_hx2_benchmark_scripts.py`, 76 tests, runs anywhere:
+`tests/test_hx2_benchmark_scripts.py`, 89 tests, runs anywhere:
 `verify_benchmark_inputs` is standard library alone, and
 `check_openmm_platform` defers its OpenMM import so the platform refusal can
 be exercised against a stub registry on a machine with no MD environment.
@@ -376,6 +425,18 @@ be exercised against a stub registry on a machine with no MD environment.
   would surface as an error rather than as the expected refusal.
 - The argon box: lattice determinism, no coincident points, and a cutoff
   within half the periodic edge, which OpenMM requires.
+- The OpenMM API surface. Every `unit.<name>` and `openmm.<name>` the two
+  check scripts evaluate is pulled out of the source with `ast` and compared
+  with the declared surface, in both directions: a name used but not declared
+  fails, and a name declared but unused fails, because a declaration that has
+  drifted from the code would let the suite pass while the real spelling went
+  unchecked. A separate scan parses every module under `python/` and fails any
+  `unit.<name>` attribute with a British spelling. The scan is over parsed
+  attribute accesses, not over the text, so the docstrings that name
+  `unit.nanometre` while explaining this failure do not trip it. Where OpenMM
+  is importable — on HX2, not here — each declared name is checked against
+  OpenMM itself, which is the authority; that test is skipped on the Mac and
+  is the one skip in this file.
 - The transfer manifest check: that it is configurable with the documented
   default, runs before the per-stage verification and before every expensive
   step, is not softened with `|| true`, refuses an absent manifest, records
@@ -397,12 +458,16 @@ Mutation-checked. On the helpers: following the recorded paths instead of the
 file names fails 9 tests; falling back to the first registered platform breaks
 5 (four failures and one error, the error being the stub refusing a name
 lookup for an unregistered platform); tolerating a digest mismatch alongside a
-tolerated absence fails 1. On the scripts: dropping `--require-validated`
+tolerated absence fails 1; restoring `unit.nanometre`, the spelling that
+failed job 2001794, fails 3. On the scripts: dropping `--require-validated`
 fails 1; softening the transfer manifest check with `|| true` fails 3;
 removing that check breaks 8; dropping the manifest's digest from the job
 record fails 1; hard-coding the manifest's location fails 1.
 
-Full Mac suite: 1,336 tests, `OK (skipped=182)`, up from 1,260. Not run:
+Full Mac suite: 1,349 tests, `OK (skipped=183)`, up from 1,336. Not run:
 anything needing OpenMM, AmberTools, a GPU or a scheduler, so
 `check_openmm_platform.smoke_test` itself and both scripts end to end are
-unverified until HX2 runs them.
+unverified until HX2 runs them. The spelling that failed job 2001794 is the
+reminder of what that means: a test suite that cannot import OpenMM cannot
+confirm an OpenMM name, which is why `check_openmm_api.py` exists and why it
+is worth running on the login node before the next submission.

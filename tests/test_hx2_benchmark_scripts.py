@@ -21,8 +21,11 @@ What is tested
 
 from __future__ import annotations
 
+import ast
 import hashlib
+import importlib.util
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -33,6 +36,7 @@ from pathlib import Path
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPOSITORY_ROOT / "python"))
 
+import check_openmm_api as api_check  # noqa: E402
 import check_openmm_platform as platform_check  # noqa: E402
 import verify_benchmark_inputs as verifier  # noqa: E402
 
@@ -594,6 +598,165 @@ class SmokeSystemTests(unittest.TestCase):
     def test_too_small_a_lattice_is_refused(self):
         with self.assertRaises(platform_check.PlatformCheckError):
             platform_check.lattice_positions(1)
+
+
+class OpenMMApiSurfaceTests(unittest.TestCase):
+    """Every OpenMM name the smoke test evaluates at run time.
+
+    `unit.nanometre` is a valid Python expression and a British spelling of a
+    unit OpenMM calls `nanometer`. It raises `AttributeError` only when it is
+    evaluated, which on the GPU job happens inside an allocation: HX2 job
+    2001794 died six seconds in for exactly that reason. These tests pull the
+    attribute names out of the source with `ast`, so the names are the ones
+    the code will evaluate, and check them against the module's declared API
+    surface. Where OpenMM is importable they are checked against OpenMM
+    itself, which is the authority; on a machine without it, the declaration
+    plus the drift test is what remains.
+    """
+
+    MODULES = ("check_openmm_platform.py", "check_openmm_api.py")
+
+    def source(self, name: str) -> str:
+        return (REPOSITORY_ROOT / "python" / name).read_text()
+
+    def attributes_of(self, name: str, base: str) -> set:
+        """Return every `<base>.<attr>` attribute name used in that module."""
+        tree = ast.parse(self.source(name))
+        found = set()
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == base
+            ):
+                found.add(node.attr)
+        return found
+
+    def test_every_unit_attribute_used_is_declared(self):
+        declared = set(platform_check.REQUIRED_UNIT_ATTRIBUTES)
+        for name in self.MODULES:
+            used = self.attributes_of(name, "unit")
+            undeclared = used - declared
+            self.assertEqual(
+                undeclared, set(),
+                f"{name} evaluates openmm.unit attributes that the "
+                f"compatibility check does not verify: {sorted(undeclared)}",
+            )
+
+    def test_the_declaration_has_not_drifted_from_the_code(self):
+        # A declared name nothing uses would be checked on HX2 for no reason,
+        # and, worse, would let the suite pass while the real spelling went
+        # unchecked.
+        used = set()
+        for name in self.MODULES:
+            used |= self.attributes_of(name, "unit")
+        self.assertEqual(set(platform_check.REQUIRED_UNIT_ATTRIBUTES), used)
+
+    def test_every_openmm_attribute_used_is_declared(self):
+        declared = set(platform_check.REQUIRED_OPENMM_ATTRIBUTES)
+        declared |= {
+            dotted.split(".", 1)[0]
+            for dotted in platform_check.REQUIRED_OPENMM_MEMBERS
+        }
+        for name in self.MODULES:
+            used = self.attributes_of(name, "openmm")
+            undeclared = used - declared
+            self.assertEqual(
+                undeclared, set(),
+                f"{name} uses openmm attributes the compatibility check does "
+                f"not verify: {sorted(undeclared)}",
+            )
+
+    def test_no_british_unit_spelling_anywhere_in_python(self):
+        # The repository is UK English in prose and in its own identifiers.
+        # Attribute names on openmm.unit are the library's, and OpenMM has no
+        # British spelling of any of them. This scans every module, not only
+        # the two above, because the next one to be written is the risk.
+        # The scan is over attribute accesses in the parsed code, not over the
+        # text: the docstrings above name `unit.nanometre` on purpose, and a
+        # test that could not tell prose from code would have to be deleted
+        # the first time someone explained the bug in a comment.
+        british = re.compile(r"metre|litre|gramme|_molar_mass")
+        offences = []
+        for path in sorted((REPOSITORY_ROOT / "python").glob("*.py")):
+            tree = ast.parse(path.read_text())
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Attribute)
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id == "unit"
+                    and british.search(node.attr)
+                ):
+                    offences.append(f"{path.name}:{node.lineno}: unit.{node.attr}")
+        self.assertEqual(offences, [], "; ".join(offences))
+
+    def test_the_declaration_names_the_american_spellings(self):
+        self.assertIn("nanometer", platform_check.REQUIRED_UNIT_ATTRIBUTES)
+        self.assertNotIn("nanometre", platform_check.REQUIRED_UNIT_ATTRIBUTES)
+
+    def test_the_compatibility_check_calls_the_shipped_builders(self):
+        # The check is only worth running if it exercises the smoke test's own
+        # construction code rather than a copy of it.
+        source = self.source("check_openmm_api.py")
+        self.assertIn("build_argon_system", source)
+        self.assertIn("build_integrator", source)
+        self.assertIn("from check_openmm_platform import", source)
+
+    def test_the_smoke_test_builds_its_system_through_the_builder(self):
+        source = self.source("check_openmm_platform.py")
+        self.assertIn("system, positions, edge, cutoff = build_argon_system(", source)
+
+    def test_the_context_property_names_are_the_openmm_7_spellings(self):
+        # OpenMM 6 called these CudaPrecision and CudaDeviceIndex; an
+        # unrecognised property name makes Context construction raise, which
+        # is the same failure mode as a misspelled unit, inside the allocation.
+        self.assertEqual(
+            platform_check.DEVICE_PROPERTY_NAMES, ("Precision", "DeviceIndex")
+        )
+
+    def test_the_smoke_test_sets_properties_from_the_declaration(self):
+        source = self.source("check_openmm_platform.py")
+        self.assertIn("properties[DEVICE_PROPERTY_NAMES[0]] = precision", source)
+
+    def test_the_compatibility_check_does_not_fail_an_unregistered_platform(self):
+        # A login node without a GPU driver registers no CUDA platform. The
+        # check must report that, not call it a failure, or it would be
+        # unusable in the one place it is meant to be run.
+        source = self.source("check_openmm_api.py")
+        self.assertIn('"registered_here": False', source)
+
+    def test_the_compatibility_check_needs_no_gpu_by_default(self):
+        parser = api_check.build_parser()
+        args = parser.parse_args([])
+        self.assertIsNone(args.context_platform)
+
+    def test_the_compatibility_check_reports_an_absent_openmm(self):
+        # Exercised on this machine, where OpenMM is genuinely absent, and a
+        # no-op where it is installed: either way the record must say which.
+        record = api_check.run()
+        self.assertIn("openmm_importable", record)
+        if not record["openmm_importable"]:
+            self.assertTrue(record["failures"])
+            self.assertIn("OpenMM", api_check.human_summary(record))
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("openmm") is not None,
+        "OpenMM is not installed here; this is the HX2 half of the check",
+    )
+    def test_every_declared_name_exists_in_the_installed_openmm(self):
+        import openmm
+        from openmm import unit
+
+        for name in platform_check.REQUIRED_UNIT_ATTRIBUTES:
+            self.assertTrue(
+                hasattr(unit, name), f"openmm.unit has no {name!r}"
+            )
+        for name in platform_check.REQUIRED_OPENMM_ATTRIBUTES:
+            self.assertTrue(hasattr(openmm, name), f"openmm has no {name!r}")
+        for dotted in platform_check.REQUIRED_OPENMM_MEMBERS:
+            owner_name, member = dotted.split(".", 1)
+            owner = getattr(openmm, owner_name)
+            self.assertTrue(hasattr(owner, member), f"openmm has no {dotted}")
 
 
 class TransferManifestTests(unittest.TestCase):

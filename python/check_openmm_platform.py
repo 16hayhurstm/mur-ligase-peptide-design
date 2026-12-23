@@ -70,6 +70,54 @@ LATTICE_SPACING_NANOMETRES = 0.4
 # The platforms for which a device index and a precision are meaningful.
 DEVICE_PLATFORMS = ("CUDA", "OpenCL", "HIP")
 
+# The context properties set on those platforms. OpenMM 7 renamed the
+# platform-prefixed names (`CudaPrecision`, `CudaDeviceIndex`) to these, and
+# an unrecognised property name makes `Context` construction raise, so these
+# are as much a run-time-only spelling as the unit names are.
+DEVICE_PROPERTY_NAMES = ("Precision", "DeviceIndex")
+
+# The OpenMM API surface this module uses, declared so it can be checked
+# against the installed OpenMM without a GPU, and so a test can assert that
+# the declaration has not drifted from the code.
+#
+# Unit names are the library's own spellings, which are American. This is the
+# one place in the repository where UK English does not apply: `unit.nanometre`
+# does not exist in OpenMM and raises AttributeError at run time, which is a
+# failure that no amount of reading the code aloud catches. Prose, comments and
+# our own identifiers stay in UK English; attribute names on `openmm.unit` are
+# whatever OpenMM calls them.
+REQUIRED_UNIT_ATTRIBUTES = (
+    "amu",
+    "elementary_charge",
+    "femtosecond",
+    "kelvin",
+    "kilojoule_per_mole",
+    "nanometer",
+    "picosecond",
+)
+
+# Attributes read from the `openmm` module itself, as `openmm.<name>`.
+REQUIRED_OPENMM_ATTRIBUTES = (
+    "Context",
+    "LangevinMiddleIntegrator",
+    "NonbondedForce",
+    "Platform",
+    "System",
+    "Vec3",
+    "version",
+)
+
+# Methods called on those objects, as "<attribute>.<method>", recorded for the
+# compatibility check. Only names resolvable without constructing anything are
+# listed; the rest are exercised by building the argon system.
+REQUIRED_OPENMM_MEMBERS = (
+    "NonbondedForce.CutoffPeriodic",
+    "Platform.getNumPlatforms",
+    "Platform.getPlatform",
+    "Platform.getPlatformByName",
+    "Platform.getPluginLoadFailures",
+)
+
 
 class PlatformCheckError(RuntimeError):
     """The requested platform could not be used, or did not behave."""
@@ -97,6 +145,21 @@ def registered_platform_names(openmm_module) -> List[str]:
         openmm_module.Platform.getPlatform(index).getName()
         for index in range(openmm_module.Platform.getNumPlatforms())
     ]
+
+
+def openmm_version(openmm_module) -> str:
+    """Return the installed OpenMM version string, or 'unknown'.
+
+    `openmm.version.version` is the documented spelling and is what OpenMM
+    8.6.1 provides. It is read defensively because this is a provenance field,
+    and a record that cannot name its OpenMM version is worth far more than a
+    job that dies after the device has been allocated for want of a label.
+    """
+    version_module = getattr(openmm_module, "version", None)
+    value = getattr(version_module, "version", None)
+    if value is None:
+        value = getattr(openmm_module, "__version__", None)
+    return str(value) if value is not None else "unknown"
 
 
 def require_platform(name: str, openmm_module=None):
@@ -179,6 +242,72 @@ def platform_properties(context, platform) -> Dict[str, Optional[str]]:
     return properties
 
 
+def build_argon_system(per_side: int = 8):
+    """Build the argon `System` and its positions, with no platform involved.
+
+    Returns `(system, positions, edge_nanometres, cutoff_nanometres)`, where
+    the positions are plain tuples in nanometres. Requires OpenMM but no GPU
+    and no platform: every unit attribute and every force API call this module
+    makes on an OpenMM object happens here, so running this function is what
+    establishes that the API surface is the one the installed OpenMM provides.
+    That is why it is separate from `smoke_test`, which needs an allocated
+    device: the compatibility check calls this on a login node.
+
+    Assumptions: the lattice spacing exceeds sigma, so no pair overlaps and no
+    minimisation is needed. Limitation: nothing here is scientific data; the
+    parameters only have to be finite and repeatable.
+    """
+    openmm = _openmm()
+    from openmm import unit  # noqa: WPS433 - deferred with openmm
+
+    positions = lattice_positions(per_side)
+    edge = box_edge_nanometres(per_side)
+    cutoff = cutoff_nanometres(edge)
+
+    system = openmm.System()
+    system.setDefaultPeriodicBoxVectors(
+        openmm.Vec3(edge, 0.0, 0.0) * unit.nanometer,
+        openmm.Vec3(0.0, edge, 0.0) * unit.nanometer,
+        openmm.Vec3(0.0, 0.0, edge) * unit.nanometer,
+    )
+    nonbonded = openmm.NonbondedForce()
+    nonbonded.setNonbondedMethod(openmm.NonbondedForce.CutoffPeriodic)
+    nonbonded.setCutoffDistance(cutoff * unit.nanometer)
+    for _ in positions:
+        system.addParticle(ARGON_MASS_AMU * unit.amu)
+        nonbonded.addParticle(
+            0.0 * unit.elementary_charge,
+            ARGON_SIGMA_NANOMETRES * unit.nanometer,
+            ARGON_EPSILON_KJ_PER_MOL * unit.kilojoule_per_mole,
+        )
+    system.addForce(nonbonded)
+    return system, positions, edge, cutoff
+
+
+def build_integrator(
+    timestep_femtoseconds: float = 2.0,
+    temperature_kelvin: float = 300.0,
+    seed: int = 20261221,
+):
+    """Build the Langevin integrator, with no platform involved.
+
+    Separate from `smoke_test` for the same reason as `build_argon_system`:
+    the integrator's unit attributes and its seed API can be checked on a
+    login node. 1/ps friction, which is the usual Langevin coupling and is not
+    a scientific setting here.
+    """
+    openmm = _openmm()
+    from openmm import unit  # noqa: WPS433 - deferred with openmm
+
+    integrator = openmm.LangevinMiddleIntegrator(
+        temperature_kelvin * unit.kelvin,
+        1.0 / unit.picosecond,
+        timestep_femtoseconds * unit.femtosecond,
+    )
+    integrator.setRandomNumberSeed(seed)
+    return integrator
+
+
 def smoke_test(
     platform_name: str,
     precision: str = "mixed",
@@ -199,43 +328,21 @@ def smoke_test(
     from openmm import unit  # noqa: WPS433 - deferred with openmm
 
     platform = require_platform(platform_name, openmm)
-    positions = lattice_positions(per_side)
-    edge = box_edge_nanometres(per_side)
-    cutoff = cutoff_nanometres(edge)
-
-    system = openmm.System()
-    system.setDefaultPeriodicBoxVectors(
-        openmm.Vec3(edge, 0.0, 0.0) * unit.nanometre,
-        openmm.Vec3(0.0, edge, 0.0) * unit.nanometre,
-        openmm.Vec3(0.0, 0.0, edge) * unit.nanometre,
+    system, positions, edge, cutoff = build_argon_system(per_side)
+    integrator = build_integrator(
+        timestep_femtoseconds=timestep_femtoseconds,
+        temperature_kelvin=temperature_kelvin,
+        seed=seed,
     )
-    nonbonded = openmm.NonbondedForce()
-    nonbonded.setNonbondedMethod(openmm.NonbondedForce.CutoffPeriodic)
-    nonbonded.setCutoffDistance(cutoff * unit.nanometre)
-    for _ in positions:
-        system.addParticle(ARGON_MASS_AMU * unit.amu)
-        nonbonded.addParticle(
-            0.0 * unit.elementary_charge,
-            ARGON_SIGMA_NANOMETRES * unit.nanometre,
-            ARGON_EPSILON_KJ_PER_MOL * unit.kilojoule_per_mole,
-        )
-    system.addForce(nonbonded)
-
-    integrator = openmm.LangevinMiddleIntegrator(
-        temperature_kelvin * unit.kelvin,
-        1.0 / unit.picosecond,
-        timestep_femtoseconds * unit.femtosecond,
-    )
-    integrator.setRandomNumberSeed(seed)
 
     properties: Dict[str, str] = {}
     if platform_name in DEVICE_PLATFORMS:
-        properties["Precision"] = precision
-        properties["DeviceIndex"] = str(device_index)
+        properties[DEVICE_PROPERTY_NAMES[0]] = precision
+        properties[DEVICE_PROPERTY_NAMES[1]] = str(device_index)
 
     started = time.perf_counter()
     context = openmm.Context(system, integrator, platform, properties)
-    context.setPositions([openmm.Vec3(*p) * unit.nanometre for p in positions])
+    context.setPositions([openmm.Vec3(*p) * unit.nanometer for p in positions])
     context.setVelocitiesToTemperature(temperature_kelvin * unit.kelvin, seed)
     context_seconds = time.perf_counter() - started
 
@@ -281,7 +388,7 @@ def smoke_test(
         },
         "platform": {
             "name": actual,
-            "openmm_version": openmm.version.version,
+            "openmm_version": openmm_version(openmm),
             "properties": platform_properties(context, platform),
             "plugin_load_failures": list(
                 openmm.Platform.getPluginLoadFailures()
